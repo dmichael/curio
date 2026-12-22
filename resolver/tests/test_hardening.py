@@ -161,23 +161,28 @@ async def test_health_reports_5xx_backend_as_down_and_404_as_up():
 # --- finding 8: unknown extensions get probed, not trusted ---
 
 
-async def test_unknown_extension_is_probed_not_assumed_media():
+@pytest.fixture
+def media_settings(tmp_path):
+    return SETTINGS.model_copy(update={"static_root": str(tmp_path), "ssrf_dns_check": False})
+
+
+async def test_unknown_extension_is_probed_not_assumed_media(media_settings):
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
         return httpx.Response(200, headers={"content-type": "text/html"}, content=b"<html>")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await resolve_ref("https://example.com/artwork.php", SETTINGS, client)
+        result = await resolve_ref("https://example.com/artwork.php", media_settings, client)
     assert result.playback_method == "send"
     assert "/media/" in result.resolved_url
 
 
-async def test_known_media_extension_skips_the_probe():
+async def test_known_media_extension_skips_the_probe(media_settings):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, headers={"content-type": "video/mp4"}, content=b"media")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await resolve_ref("https://example.com/artwork.mp4", SETTINGS, client)
+        result = await resolve_ref("https://example.com/artwork.mp4", media_settings, client)
     assert result.playback_method == "play"
     assert result.resolved is True
     assert "/media/" in result.resolved_url

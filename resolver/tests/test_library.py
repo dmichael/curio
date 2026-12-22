@@ -2,7 +2,6 @@
 (library.py, /library)."""
 
 import asyncio
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -12,6 +11,7 @@ from resolver.config import Settings, get_settings
 from resolver.favorites import get_favorites
 from resolver.library import library_status, store_resolved
 from resolver.overrides import get_registry
+from resolver.resolve import resolve_ref
 from resolver.seed import SeedJob, _warm_txid, run_seed
 from resolver.static_store import ResolutionStatus, StaticStore
 
@@ -110,20 +110,23 @@ async def test_warm_txid_records_success_not_failure():
 
 
 async def test_store_resolved_arweave_verifies_the_same_core_cache():
-    result = SimpleNamespace(
-        resolved=True,
-        resolved_url="http://ar.internal/txFAV",
-        provider="arweave",
-        original_ref="ar://txFAV",
-    )
+    txid = "F" * 43
+    settings = SETTINGS.model_copy(update={"arweave_cold_timeout": 47.0})
+    methods = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, headers={"x-cache": "HIT"}, content=b"art bytes")
+        assert request.url == f"http://ar.internal/{txid}"
+        assert request.extensions["timeout"]["read"] == 47.0
+        methods.append(request.method)
+        cache = "HIT" if methods == ["HEAD", "GET", "GET"] else "MISS"
+        return httpx.Response(200, headers={"x-cache": cache, "content-type": "image/png"}, content=b"art bytes")
 
     async with client_for(handler) as client:
-        outcome = await store_resolved(result, SETTINGS, client)
+        result = await resolve_ref(f"ar://{txid}", settings, client)
+        outcome = await store_resolved(result, settings, client)
 
     assert outcome == "stored"
+    assert methods == ["HEAD", "GET", "GET"]
 
 
 # --- seed-driven HTTP capture -------------------------------------------------
@@ -216,7 +219,8 @@ def kubo_handler(request: httpx.Request) -> httpx.Response | None:
 
 
 async def test_library_status_counts_all_three_planes(tmp_path):
-    settings = SETTINGS.model_copy(update={"static_root": str(tmp_path)})
+    settings = SETTINGS.model_copy(update={"static_root": str(tmp_path), "arweave_cold_timeout": 47.0})
+    register_arweave(settings, "txTIMEOUT")
     register_arweave(settings, "txHIT")
     register_arweave(settings, "txEVICTED")
 
@@ -225,6 +229,9 @@ async def test_library_status_counts_all_three_planes(tmp_path):
         if kubo is not None:
             return kubo
         assert request.method == "HEAD"
+        assert request.extensions["timeout"]["read"] == 10.0
+        if request.url.path == "/txTIMEOUT":
+            raise httpx.ReadTimeout("Core did not answer in time", request=request)
         cache = "HIT" if request.url.path == "/txHIT" else "MISS"
         return httpx.Response(200, headers={"x-cache": cache})
 
@@ -232,7 +239,7 @@ async def test_library_status_counts_all_three_planes(tmp_path):
         status = await library_status(settings, client)
 
     assert status["ipfs"] == {"pinned": 3, "repo_size_bytes": 123_456, "repo_objects": 42}
-    assert status["arweave"]["known_warmed"] == 2
+    assert status["arweave"]["known_warmed"] == 3
     assert status["arweave"]["currently_cached"] == 1
     assert "same persistent Core" in status["arweave"]["operation"]
     assert status["registry"] == {"overrides": None, "favorites": None}

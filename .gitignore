@@ -18,3 +18,15 @@ MEMORY.md
 memory-notes/
 recovery-handoff-prompt.md
 recovery-manifest.md
+
+# Local captures, playlists and one-off device diagnostics
+/.amp/in/
+/.idea/
+/.playlists/
+/.playwright-mcp/
+/degrowth-1080p.png
+/scripts/extract_sourcemap.py
+/scripts/ff1_probe_scaling.py
+/scripts/ff1_rotate.py
+/scripts/ff1_status.py
+/scripts/probe_orientation.py

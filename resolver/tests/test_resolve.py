@@ -1,3 +1,4 @@
+import base64
 import json
 
 import httpx
@@ -470,6 +471,50 @@ async def test_arweave_query_is_preserved():
     assert result.provider == "arweave"
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_arweave_path_selects_token_instead_of_manifest_index(wrapped):
+    child = "c" * 43
+    manifest = {"manifest": "arweave/paths", "index": {"path": "1"},
+                "paths": {"1": {"id": "a" * 43}, "2": {"id": child}}}
+    if wrapped:
+        manifest = {"raw-id": TXID, "content-type": "application/x.arweave-manifest+json",
+                    "body": json.dumps(manifest)}
+    token = {"name": "Second", "image": "ipfs://bafyART/image.jpg"}
+    routes = {
+        f"http://ar.internal/{TXID}/2": {"status_code": 200, "json": manifest},
+        f"http://ar.internal/{TXID}/3": {"status_code": 200, "json": manifest},
+        f"http://ar.internal/{child}": {"status_code": 200, "json": token},
+        "http://ipfs.internal/ipfs/bafyART/image.jpg": {
+            "status_code": 200, "headers": {"content-type": "image/jpeg"},
+        },
+    }
+    async with fake_net(routes) as client:
+        uri = f"https://arweave.net/{TXID}"
+        assert await resolve_module.read_token_metadata(uri + "/2", SETTINGS, client) == token
+        assert await resolve_module.read_token_metadata(uri + "/3", SETTINGS, client) is None
+        result = await resolve_ref(f"ar://{TXID}/2", SETTINGS, client)
+        assert result.title == "Second" and result.final_ref == token["image"]
+
+
+async def test_arweave_manifest_entry_that_is_not_metadata_is_named_in_the_note():
+    child = "c" * 43
+    manifest = {"manifest": "arweave/paths", "index": {"path": "index.html"},
+                "paths": {"index.html": {"id": child}}}
+    routes = {
+        f"http://ar.internal/{TXID}": {
+            "status_code": 200, "headers": {"content-type": "application/x.arweave-manifest+json"},
+            "content": json.dumps(manifest),
+        },
+        f"http://ar.internal/{child}": {
+            "status_code": 200, "headers": {"content-type": "text/html"}, "content": "<html></html>",
+        },
+    }
+    async with fake_net(routes) as client:
+        result = await resolve_ref(f"ar://{TXID}", SETTINGS, client)
+    assert not result.resolved and result.final_ref == f"ar://{TXID}"
+    assert "manifest entry is not JSON metadata" in result.note
+
+
 async def test_arweave_manifest_metadata_recurses():
     media_txid = "z" * 43
     routes = {
@@ -676,7 +721,7 @@ async def test_verse_fetch_failure_is_reported_not_raised():
 
 # --- verse.works chain-first resolution ---
 
-CHAIN_CONTRACT = "0x92e4e31e4be8e944aed5b8fbaffd8f7050b2b8ef"
+CHAIN_CONTRACT = "0x" + "92e4" * 10
 CHAIN_RPC_URL = "http://eth.internal/rpc"
 CHAIN_OG_IMAGE_META = (
     '<meta property="og:image" content="https://verse.works/image/w1400/static%2Fart.jpg@jpeg"/>'
@@ -780,10 +825,8 @@ async def test_verse_chain_erc1155_uri_substitutes_token_id():
 
 # --- verse.works /items/ethereum/<contract>/<tokenId> (chain coordinates in the URL) ---
 
-# Real contract/tokenId/tokenURI observed for verse.works/items/ethereum/.../1
-# (tokenURI(1) -> https://arweave.net/vqogyJ6jULRyaylzfCEtxHU5gm1IZe1Q7pyhTWcowIM, "Flatiron").
-ITEMS_CONTRACT = "0xf7d3e687883b98eafb8808fa9b53ee065fb2e43f"
-ITEMS_METADATA_TXID = "vqogyJ6jULRyaylzfCEtxHU5gm1IZe1Q7pyhTWcowIM"
+ITEMS_CONTRACT = "0x" + "f7d3" * 10
+ITEMS_METADATA_TXID = "M" * 43
 ITEMS_URL = f"https://verse.works/items/ethereum/{ITEMS_CONTRACT}/1"
 
 
@@ -793,7 +836,7 @@ async def test_verse_items_url_resolves_through_chain_to_canonical_media():
         f"http://ar.internal/{ITEMS_METADATA_TXID}": {
             "status_code": 200,
             "headers": {"content-type": "application/json"},
-            "json": {"name": "Flatiron", "image": f"https://arweave.net/{TXID}"},
+            "json": {"name": "Example", "image": f"https://arweave.net/{TXID}"},
         },
         f"http://ar.internal/{TXID}": {
             "status_code": 200, "headers": {"content-type": "image/png"},
@@ -809,7 +852,7 @@ async def test_verse_items_url_resolves_through_chain_to_canonical_media():
     assert result.source_kind == "arweave"
     assert result.final_ref == f"ar://{TXID}"
     assert result.resolved_url == f"http://box:3000/arweave/{TXID}"
-    assert result.title == "Flatiron"
+    assert result.title == "Example"
 
 
 @pytest.mark.parametrize(
@@ -832,11 +875,11 @@ async def test_verse_items_malformed_path_falls_through_to_generic_handling(path
 
 async def test_verse_items_chain_failure_falls_back_to_items_page_scrape():
     chain_settings = SETTINGS.model_copy(update={"eth_rpc_url": CHAIN_RPC_URL})
-    page = '<meta property="og:image" content="https://verse.works/image/w1400/static%2Fflatiron.jpg@jpeg"/>'
+    page = '<meta property="og:image" content="https://verse.works/image/w1400/static%2Fexample.jpg@jpeg"/>'
     routes = {ITEMS_URL: {"status_code": 200, "text": page}}
     async with fake_net_with_chain(routes, CHAIN_RPC_URL) as client:  # both selectors revert
         result = await resolve_ref(ITEMS_URL, chain_settings, client)
-    assert result.resolved_url == "https://verse.works/image/source/static%2Fflatiron.jpg"
+    assert result.resolved_url == "https://verse.works/image/source/static%2Fexample.jpg"
 
 
 async def test_verse_items_chain_failure_with_no_scrape_fallback_names_coordinates():
@@ -932,9 +975,6 @@ async def test_ethereum_token_uri_degrades_on_malformed_rpc_json(rpc_payload):
 
 
 async def test_base64_data_uri_metadata_recurses():
-    import base64
-    import json
-
     payload = base64.b64encode(
         json.dumps({"name": "Onchain", "image": "ipfs://bafyIMG/one.png"}).encode()
     ).decode()
@@ -944,6 +984,34 @@ async def test_base64_data_uri_metadata_recurses():
     assert result.title == "Onchain"
     assert result.provider == "data"
     assert result.resolved is True
+
+
+@pytest.mark.parametrize("encoding", ["base64", "percent"])
+async def test_inline_metadata_reader_and_resolver_share_size_limits(encoding):
+    target = "ipfs://bafyIMG/one.png"
+    document = {"image": target}
+    exact = json.dumps(document).encode()
+    # Base64 rounds up to a three-byte group. Use the same encoded length
+    # for a document at the cap and one that is a decoded byte over the cap.
+    exact += b" " * ((1 - len(exact)) % 3)
+    settings = SETTINGS.model_copy(update={"data_max_bytes": len(exact)})
+    if encoding == "base64":
+        base = "data:application/json;base64,"
+        accepted = base + base64.b64encode(exact).decode()
+        rejected = [base + base64.b64encode(exact + b" ").decode(), accepted + "!"]
+    else:
+        accepted = "data:application/json," + "".join(f"%{byte:02X}" for byte in exact)
+        rejected = [accepted + "%20"]
+
+    async with fake_net({"http://ipfs.internal/ipfs/bafyIMG/one.png": {"status_code": 200}}) as client:
+        assert await resolve_module.read_token_metadata(accepted, settings, client) == document
+        assert (await resolve_ref(accepted, settings, client)).final_ref == target
+    async with no_net() as client:
+        for ref in rejected:
+            assert await resolve_module.read_token_metadata(ref, settings, client) is None
+            result = await resolve_ref(ref, settings, client)
+            assert not result.resolved
+            assert "exceeds configured size limit" in (result.note or "")
 
 
 async def test_plain_data_uri_metadata_recurses():
@@ -995,8 +1063,43 @@ async def test_extensionless_url_sniffed_as_json_is_metadata():
             "status_code": 200,
             "headers": {"content-type": "application/json"},
             "json": {"name": "One", "image": "ipfs://bafyIMG/one.png"},
-        }
+        },
+        "HEAD http://ipfs.internal/ipfs/bafyIMG/one.png": {
+            "status_code": 200, "headers": {"content-type": "image/png"},
+        },
     }
     async with fake_net(routes) as client:
         result = await resolve_ref("https://api.example.com/token/1", SETTINGS, client)
+    assert result.resolved
     assert result.resolved_url == "http://box:8080/ipfs/bafyIMG/one.png"
+
+
+@pytest.mark.parametrize("body", ["[]", '"a title"', "null"])
+@pytest.mark.parametrize("suffix", ["", ".json"])
+async def test_http_metadata_requires_a_json_object(body, suffix, tmp_path):
+    ref = f"https://api.example.com/token/1{suffix}"
+    settings = SETTINGS.model_copy(update={"static_root": str(tmp_path)})
+    routes = {ref: {"status_code": 200, "headers": {"content-type": "application/json"}, "text": body}}
+    async with fake_net(routes) as client:
+        result = await resolve_ref(ref, settings, client)
+    assert not result.resolved
+    assert result.status == ResolutionStatus.FAILED
+    assert result.note == "metadata is not a JSON object"
+
+
+@pytest.mark.parametrize("content_type,limit", [("application/json", 8), ("image/png", 16)])
+async def test_direct_body_limit_counts_bytes_beyond_declared_length(content_type, limit, tmp_path):
+    ref = "https://api.example.com/token/1"
+    settings = SETTINGS.model_copy(update={
+        "static_root": str(tmp_path), "fetch_max_bytes": 8, "static_max_bytes": 16,
+    })
+    routes = {ref: {
+        "status_code": 200,
+        "headers": {"content-type": content_type, "content-length": "1"},
+        "content": b'{"name":"too large"}',
+    }}
+    async with fake_net(routes) as client:
+        result = await resolve_ref(ref, settings, client)
+    assert not result.resolved
+    assert result.note == f"media fetch failed: response larger than {limit} bytes"
+    assert not list(tmp_path.glob(".fetch-*"))

@@ -16,21 +16,22 @@ from starlette.datastructures import UploadFile
 
 from .config import Settings
 from .favorites import Favorites
-from .fixups import mint_display_extension
+from .fixups import mint_display_extension, static_media_id
 from .library import store_resolved
 from .overrides import Override, OverrideRegistry, validate_entry
 from .refs import canonical_ref_key
-from .resolve import Resolved, resolve_ref, storage_intent
+from .resolve import Resolved, resolve_ref
 from .static_store import ResolutionStatus, StaticStore, playable
 
 
 def store_static(result: Resolved, settings: Settings) -> bool:
     """Mark a source-native static object as stored without routing it through IPFS."""
-    if result.source_kind not in {"http", "data", "upload"} or "/media/" not in result.resolved_url:
+    if result.source_kind not in {"http", "data", "upload"}:
         return False
-    return StaticStore(settings.static_root, settings.static_cache_max_bytes).store(
-        result.resolved_url.rsplit("/", 1)[-1]
-    )
+    file_id = static_media_id(result.resolved_url)
+    if not file_id:
+        return False
+    return StaticStore(settings.static_root, settings.static_cache_max_bytes).store(file_id)
 
 
 def _media_path(url: str) -> str:
@@ -185,17 +186,28 @@ def dp1_playlist(
 ) -> dict[str, Any]:
     """Build a complete, unsigned DP-1 1.0.0 playlist from catalogued refs.
 
-    Every ref must already be stored and playable (see lookup_resolution /
-    playable()); an unknown or failed ref raises ValueError naming it — a
-    playlist must never silently drop or include broken work. Curio only
-    speaks the wire format here: signing and device delivery stay with the
+    Every ref must already be stored and playable. An unknown or failed ref
+    raises ValueError naming it so the playlist never silently drops or includes
+    broken work. Curio only speaks the wire format here: signing and device delivery stay with the
     operator's DP-1 tooling (e.g. ff-cli).
     """
-    items: list[dict[str, Any]] = []
-    for ref in refs:
-        record = lookup_resolution(ref, settings)
-        if record is None or not record["playable"]:
+    if not refs or (duration is not None and duration <= 0):
+        raise ValueError("Provide at least one ref and a positive duration if specified")
+    keys = [canonical_ref_key(ref) for ref in refs]
+    store = StaticStore(settings.static_root, settings.static_cache_max_bytes)
+    catalogue = store.resolutions(keys)
+    records = []
+    for ref, key in zip(refs, keys):
+        record = catalogue.get(key)
+        if record is None or not playable(record):
             raise ValueError(f"ref is not catalogued or not playable: {ref}")
+        records.append(record)
+    return build_playlist(records, origin, title, duration)
+
+
+def build_playlist(records, origin, title, duration):
+    items: list[dict[str, Any]] = []
+    for record in records:
         media_type = str(record.get("media_type") or "")
         item: dict[str, Any] = {
             "id": str(uuid.uuid4()),
@@ -231,6 +243,22 @@ async def preview_reference(
     return await resolve_ref(ref, settings, client, origin=origin)
 
 
+async def playback_record(ref, settings, client, origin):
+    record = lookup_resolution(ref, settings)
+    if record is not None:
+        if not record["playable"]:
+            raise ValueError(f"ref is not playable: {ref}")
+        return record
+
+    result = await preview_reference(ref, settings, client, origin)
+    if not result.resolved or not (result.content_type or "").startswith(("image/", "video/")):
+        raise ValueError(f"ref is not catalogued or not a playable image or video: {ref}")
+    return {
+        "media_path": mint_display_extension(_media_path(result.resolved_url), result.content_type),
+        "media_type": result.content_type,
+    }
+
+
 async def store_reference(
     ref: str,
     settings: Settings,
@@ -238,8 +266,7 @@ async def store_reference(
     origin: str,
 ) -> tuple[dict[str, Any], bool]:
     """Resolve one reference, store its final artifact, and record its playback route."""
-    with storage_intent():
-        result = await resolve_ref(ref, settings, client, origin=origin)
+    result = await resolve_ref(ref, settings, client, origin=origin, preserve=True)
     if not result.resolved:
         return failed_resolution_payload(ref, result.note), False
 

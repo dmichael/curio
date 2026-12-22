@@ -3,6 +3,8 @@
 Curio is designed for a trusted household or studio network. It has no user
 authentication or per-action authorization. Any client that can reach port 8090
 can submit and upload media, start seed jobs, and modify favorites and overrides.
+The MCP endpoint on the same port also exposes saved accounts and allows
+clients to control a paired FF1. Restrict access to trusted devices.
 Do not expose Curio directly to the public internet.
 
 Only the resolver HTTP service is published on port 8090. Kubo and AR.IO HTTP
@@ -35,4 +37,4 @@ impact. Do not publish an unpatched vulnerability in an issue.
 
 ## Supported versions
 
-Until the first release, security fixes apply to the current `main` branch.
+Security fixes apply to the current `main` branch.

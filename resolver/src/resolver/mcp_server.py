@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from . import operations
+from . import ff1, inventory, operations
 from .config import get_settings
 from .favorites import FavoriteError, Favorites, get_favorites, list_resolved
 from .health import gateway_health
@@ -14,7 +14,7 @@ from .library import library_status as _library_status
 from .origin import effective_origin
 from .overrides import OverrideError, OverrideRegistry, get_registry
 from .seed import get_job, list_jobs, start_seed
-from .wallets import list_wallet_tokens
+from .wallets import EVM_CHAINS, list_wallet_tokens, parse_account_id, resolve_evm_account
 
 _INSTRUCTIONS = (
     "Curio stores NFT media references and local files, then serves them "
@@ -125,6 +125,112 @@ async def lookup(ref: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+async def list_accounts() -> dict[str, Any]:
+    """List saved accounts by chain. Group by ens_name when present. Base is registration-only."""
+    accounts = inventory.list_accounts(get_settings().static_root)
+    return {"count": len(accounts), "accounts": accounts}
+
+
+@mcp.tool()
+async def add_account(account_id: str, label: str | None = None) -> dict[str, Any]:
+    """Remember one CAIP-10 ID on Ethereum, Base or Tezos. For ENS use add_evm_accounts.
+
+    No ownership check, sync or downloads. Adding an existing account leaves its label alone.
+    """
+    chain, address = parse_account_id(account_id)
+    added = inventory.add_accounts(get_settings().static_root, [chain], address, label)
+    return {"account_id": f"{chain}:{address}", "added": bool(added)}
+
+
+@mcp.tool()
+async def add_evm_accounts(ref: str, chains: list[Literal["ethereum", "base"]],
+                           label: str | None = None) -> dict[str, Any]:
+    """Save a 0x address or the Ethereum address of an ENS name on only the requested chains.
+
+    Ask which chains if unspecified. Repeating preserves labels. No ownership check or sync.
+    """
+    if not chains:
+        raise ValueError("Choose at least one chain")
+    ref = ref.strip().lower()
+    settings = get_settings()
+    address = (await resolve_evm_account(ref, settings, _require_client())).lower()
+    ens_name = ref if ref.endswith(".eth") else None
+    chain_ids = [EVM_CHAINS[c] for c in dict.fromkeys(chains)]
+    added = inventory.add_accounts(settings.static_root, chain_ids, address, label, ens_name)
+    return {"address": address, "added": added}
+
+
+@mcp.tool()
+async def update_account(account_id: str, label: str | None) -> dict[str, Any]:
+    """Set a saved account's label by CAIP-10 ID from list_accounts. Pass null to clear it."""
+    chain, address = parse_account_id(account_id)
+    updated = inventory.update_account(get_settings().static_root, chain, address, label)
+    return {"account_id": f"{chain}:{address}", "updated": updated}
+
+
+@mcp.tool()
+async def remove_account(account_id: str) -> dict[str, Any]:
+    """Forget a CAIP-10 ID from list_accounts without deleting stored art."""
+    chain, address = parse_account_id(account_id)
+    removed = await inventory.remove_account(get_settings().static_root, chain, address)
+    return {"account_id": f"{chain}:{address}", "removed": removed}
+
+
+@mcp.tool()
+async def refresh_account(account_id: str) -> dict[str, Any]:
+    """Refresh registered Ethereum or Tezos holdings in the background.
+
+    Use the CAIP-10 ID from list_accounts. Poll account_tokens. No artwork is preserved.
+    """
+    return inventory.refresh(account_id, get_settings(), _require_client())
+
+
+Classification = Literal["art", "non_art", "spam", "unreviewed"]
+
+
+@mcp.tool()
+async def classify_token(account_id: str, contract: str, token_id: str,
+                         classification: Classification) -> dict[str, Any]:
+    """Save the collector's decision for a token from account_tokens across all local accounts.
+
+    Use non_art for legitimate non-art tokens and unreviewed to undo. No media is fetched.
+    """
+    return inventory.classify(get_settings().static_root, account_id, contract,
+                              token_id, classification)
+
+
+@mcp.tool()
+async def account_tokens(account_id: str, q: str = "", contract: str | None = None,
+                         limit: int = 50, offset: int = 0,
+                         classification: Literal[Classification, "all"] = "art") -> dict[str, Any]:
+    """Browse classified art locally. Use classification='all' for the full Ethereum or Tezos inventory.
+
+    Tezos metadata comes from TzKT (indexer). Preserve KT1 contract case.
+
+    For review, request 'unreviewed' with limit=1 and offset=0 after each decision.
+    For a fixed list follow next_offset. Total counts all holdings, regardless of filters.
+
+    Search q matches title, description or indexed collection_name, even without a title.
+    metadata_issue distinguishes an unavailable token URI from unreadable metadata.
+    Null holdings_at means never refreshed. Metadata can be older than holdings.
+    refresh_phase 'empty_unconfirmed' means the last scan found nothing and the saved
+    holdings were kept. Call refresh_account again to clear them if the account is empty.
+    Null catalogue_status means no matching reference, not proof
+    of missing media. Use wallet_tokens for live metadata.
+
+    creator_credits answers who made a Tezos work: the creators and authors its own metadata
+    credits, never the holder or minter. Each credit has address, name and name_source.
+    'tzkt_alias' is TzKT's label for that account and 'token_metadata' is a name written in the
+    metadata. Neither is a verified artist credit, so say which one you are quoting. A null name
+    means no name is known: give the address and do not substitute another name. An empty list
+    means the metadata credits nobody. Null creator_credits means the token is on Ethereum, where
+    Curio has no creator source, or was saved before credits were: call refresh_account.
+    """
+    return inventory.browse(get_settings().static_root, account_id, q, contract,
+                            limit, offset, classification)
+
+
+@mcp.tool()
 async def wallet_tokens(
     ref: str,
     limit: int | None = None,
@@ -140,7 +246,9 @@ async def wallet_tokens(
     labeled fallback. Each token carries name, contract, token_id,
     token_uri, metadata_source, mime, refs, and primary_ref — pass
     primary_ref to resolve for a playable URL, or use seed_wallet to store
-    every listed work. status=true is the AUDIT view: every token's
+    every listed work. Tezos tokens also carry creator_credits, read as in
+    account_tokens but with TzKT's current aliases; creators is the raw
+    metadata list. status=true is the AUDIT view: every token's
     primary_ref is resolved and classified in place ('ok', 'substituted',
     'unreachable', 'unresolvable', or 'no-ref') plus a status_counts
     summary — the way to find rot without a per-token loop; expect the call
@@ -336,9 +444,8 @@ async def dp1_playlist(
     DP-1 is the display protocol spoken by DP-1 players (e.g. the Feral File
     FF1). Time-based media (video/audio) gets display.loop=true and a long
     duration so a single work loops natively instead of ending and
-    triggering a playlist-advance reload. Sign and play the result with the
-    operator's DP-1 tooling (e.g. `ff-cli validate`, `ff-cli sign`, `ff-cli
-    play`) — Curio never signs a playlist or talks to a device. Every ref
+    triggering a playlist-advance reload. For playback on Curio's paired
+    device use ff1_display instead of exporting a playlist. Every ref
     must already be catalogued and playable (resolve it first); an unknown
     or failed ref raises rather than being silently dropped from the
     playlist.
@@ -346,6 +453,100 @@ async def dp1_playlist(
     return operations.dp1_playlist(
         refs, get_settings(), _mcp_origin(ctx), title=title, duration=duration
     )
+
+
+@mcp.tool()
+async def ff1_pair(device_id: str, address: str) -> dict[str, Any]:
+    """Pair Curio with an FF1 using its FF1-XXXXXXXX ID and private IPv4 address.
+
+    Show the owner the returned link and manual code for Add controller in the
+    Feral File app. Select Can display, not Owner. After approval use ff1_status.
+    """
+    return await ff1.pair(device_id, address)
+
+
+@mcp.tool()
+async def ff1_status(check_updates: bool = False) -> dict[str, Any]:
+    """Check pairing, orientation and whether the FF1 presented the selected work.
+
+    Set check_updates to compare Curio's bundled ff-cli with npm. This installs nothing.
+    """
+    async with ff1.lock:
+        result = await ff1.status()
+    if check_updates:
+        result["cli"] = await ff1.check_version(_require_client())
+    return result
+
+
+@mcp.tool()
+async def ff1_display(
+    refs: list[str],
+    title: str | None = None,
+    duration: int | None = None,
+    orientation: Literal["auto", "portrait", "landscape", "keep"] = "auto",
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """Display a single image or video directly on the FF1 without calling resolve first.
+
+    Pass its primary_ref. Playback does not preserve media. Playlists and HTML require
+    catalogued refs. Duration is seconds per item.
+    Auto rotates for one unambiguous image or video. Use keep to preserve rotation.
+    If sent but not presented, check ff1_status before claiming playback.
+    """
+    return await ff1.display(refs, _mcp_origin(ctx), title, duration, orientation, _require_client())
+
+
+@mcp.tool()
+async def ff1_rotate(clockwise: bool = True) -> dict[str, Any]:
+    """Rotate the paired FF1 by one quarter turn."""
+    async with ff1.lock:
+        return await ff1.command("rotate", *([] if clockwise else ["--counterclockwise"]))
+
+
+@mcp.tool()
+async def ff1_volume(percent: int | None = None, mute: bool | None = None) -> dict[str, Any]:
+    """Read volume, set it from 0 to 100, or mute/unmute the FF1."""
+    args = []
+    if percent is not None:
+        if not 0 <= percent <= 100:
+            raise ValueError("Volume must be 0–100")
+        args.extend(["--set", str(percent)])
+    if mute is not None:
+        args.append("--mute" if mute else "--unmute")
+    async with ff1.lock:
+        return await ff1.command("volume", *args)
+
+
+@mcp.tool()
+async def ff1_sleep() -> dict[str, Any]:
+    """Put the paired FF1 to sleep now."""
+    async with ff1.lock:
+        return await ff1.command("sleep")
+
+
+@mcp.tool()
+async def ff1_wake() -> dict[str, Any]:
+    """Wake the paired FF1 now."""
+    async with ff1.lock:
+        return await ff1.command("wake")
+
+
+@mcp.tool()
+async def ff1_schedule(
+    enabled: bool | None = None,
+    sleep: str | None = None,
+    wake: str | None = None,
+    days: Literal["all", "weekdays", "weekends"] | None = None,
+) -> dict[str, Any]:
+    """Read or change the FF1 sleep schedule. Use device-local HH:MM times."""
+    args = []
+    if enabled is not None:
+        args.append("--enable" if enabled else "--disable")
+    for option, value in (("sleep", sleep), ("wake", wake), ("days", days)):
+        if value is not None:
+            args.append(f"--{option}={value}")
+    async with ff1.lock:
+        return await ff1.command("schedule", *args)
 
 
 @mcp.tool()

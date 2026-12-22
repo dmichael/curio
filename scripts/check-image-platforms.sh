@@ -12,7 +12,7 @@ docker buildx version >/dev/null 2>&1 || fail 'docker buildx is required'
 images=()
 while IFS= read -r image; do images+=("$image"); done < <(
   awk '/^[[:space:]]+image: /{print $2}' "$ROOT/appliance/compose.yaml" | grep -v '^curio-resolver:'
-  awk '$1 == "FROM" {print $2; exit}' "$ROOT/resolver/Dockerfile"
+  awk '$1 == "FROM" {print $2}' "$ROOT/resolver/Dockerfile"
 )
 [[ ${#images[@]} -ge 3 ]] || fail 'could not identify the pinned base images'
 

@@ -63,7 +63,7 @@ def test_display_form_requires_same_origin(http_client, monkeypatch):
 def test_display_form_uses_browser_origin_when_media_origin_is_configured(
     http_client, monkeypatch
 ):
-    monkeypatch.setenv("RESOLVER_PUBLIC_BASE_URL", "http://192.168.1.132:8090")
+    monkeypatch.setenv("RESOLVER_PUBLIC_BASE_URL", "http://192.0.2.10:8090")
     get_settings.cache_clear()
     calls = []
 
@@ -78,12 +78,12 @@ def test_display_form_uses_browser_origin_when_media_origin_is_configured(
     response = http_client.post(
         "/display",
         data={"uri": "ipfs://bafyPREVIEW/art.png"},
-        headers={"Host": "siskin.local:8090", "Sec-Fetch-Site": "same-origin"},
+        headers={"Host": "curio.local:8090", "Sec-Fetch-Site": "same-origin"},
         follow_redirects=False,
     )
     assert response.status_code == 303
     assert calls == [
-        ("ipfs://bafyPREVIEW/art.png", "http://192.168.1.132:8090")
+        ("ipfs://bafyPREVIEW/art.png", "http://192.0.2.10:8090")
     ]
     get_settings.cache_clear()
 

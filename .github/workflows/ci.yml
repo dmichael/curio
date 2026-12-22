@@ -30,7 +30,7 @@ jobs:
           cache-dependency-path: resolver/pyproject.toml
 
       - name: Install resolver with development dependencies
-        run: python -m pip install -e "resolver/[dev]"
+        run: python -m pip install -c resolver/constraints.txt -e "resolver/[dev]"
 
       - name: Lint
         working-directory: resolver
@@ -50,6 +50,9 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"
+
+      - name: Check public release contents
+        run: bash scripts/check-public-tree.sh
 
       - name: Test rendered configuration and shell behavior
         run: ./appliance/tests/test-appliance.sh

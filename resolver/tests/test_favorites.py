@@ -11,6 +11,7 @@ import os
 import httpx
 import pytest
 
+from resolver import operations
 from resolver.config import Settings, get_settings
 from resolver.favorites import (
     DuplicateFavorite,
@@ -18,9 +19,13 @@ from resolver.favorites import (
     Favorites,
     FavoritesUnparseable,
     get_favorites,
+    list_resolved,
 )
+from resolver.fixups import static_media_id
 from resolver.library import store_resolved
+from resolver.overrides import Override, get_registry
 from resolver.resolve import Resolved
+from resolver.static_store import StaticStore
 
 # --- store ---------------------------------------------------------------
 
@@ -222,3 +227,79 @@ def test_favorite_endpoints_disabled_without_path(http_client, monkeypatch):
             assert "RESOLVER_FAVORITES_PATH" in response.json()["error"]
     finally:
         get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("pairs", [1, 10])
+async def test_catalogued_favorites_list_without_outbound_requests(tmp_path, pairs):
+    settings = Settings(static_root=str(tmp_path / "media"), ssrf_dns_check=False)
+    favorites = Favorites(str(tmp_path / "favorites.json"))
+    origin = "https://curio.example"
+    requests = []
+
+    def respond(request):
+        requests.append(request.method)
+        return httpx.Response(200, headers={"content-type": "image/png"}, content=b"image")
+
+    refs = [f"https://art.example/{i}.png" for i in range(pairs)]
+    refs += [f"ipfs://bafyART{i}/art.png" for i in range(pairs)]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        for ref in refs:
+            assert (await operations.store_reference(ref, settings, client, "http://seed.local"))[1]
+            favorites.add(ref, title="Saved title")
+        assert requests.count("GET") == requests.count("HEAD") == pairs
+        requests.clear()
+        for _ in range(2):
+            listed = await list_resolved(favorites, settings, client, origin)
+            assert [entry["ref"] for entry in listed] == refs
+            assert not requests, f"catalogued favourites made outbound requests: {requests}"
+            for entry in listed:
+                assert entry["resolved"] and not entry["substituted"]
+                assert entry["title"] == "Saved title"
+                assert entry["source_ref"] == entry["final_ref"] == entry["ref"]
+                assert entry["playback_method"] == "play"
+                stored = operations.lookup_resolution(entry["ref"], settings)
+                assert entry["resolved_url"] == f"{origin}{stored['media_path']}"
+
+
+async def test_favorites_keep_live_fallback_and_override_disclosure(tmp_path):
+    settings = Settings(static_root=str(tmp_path / "media"), ssrf_dns_check=False,
+                        overrides_path=str(tmp_path / "overrides.toml"))
+    favorites = Favorites(str(tmp_path / "favorites.json"))
+    origin = "https://curio.example"
+    overridden = "https://art.example/old.png"
+    missing = "https://art.example/missing.png"
+    uncatalogued = "https://art.example/live.png"
+    replacement = "https://art.example/new.html"
+    metadata = "https://art.example/work.json"
+    requests = []
+
+    def respond(request):
+        path = request.url.path
+        requests.append(path)
+        if path == "/work.json":
+            return httpx.Response(200, json={"name": "Work title", "animation_url": overridden})
+        content_type = "text/html" if path == "/new.html" else "image/png"
+        return httpx.Response(200, headers={"content-type": content_type}, content=path.encode())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        for ref in (overridden, missing, metadata):
+            assert (await operations.store_reference(ref, settings, client, origin))[1]
+        store = StaticStore(settings.static_root)
+        stored = operations.lookup_resolution(missing, settings)
+        store.get(static_media_id(stored["media_path"]))[1].unlink()
+        assert not operations.lookup_resolution(missing, settings)["playable"]
+        get_registry(settings.overrides_path).upsert(Override(overridden, replacement, "captured-original"))
+        for ref in (missing, overridden, uncatalogued, metadata):
+            favorites.add(ref)
+        requests.clear()
+
+        listed = await list_resolved(favorites, settings, client, origin)
+
+    assert sorted(requests) == ["/live.png", "/missing.png", "/new.html", "/new.html", "/work.json"]
+    assert [entry["ref"] for entry in listed] == [missing, overridden, uncatalogued, metadata]
+    assert [entry["final_ref"] for entry in listed] == [missing, replacement, uncatalogued, replacement]
+    assert [entry["substituted"] for entry in listed] == [False, True, False, True]
+    assert [entry["playback_method"] for entry in listed] == ["play", "send", "play", "send"]
+    assert listed[-1]["title"] == "Work title"
+    assert all(entry["resolved"] and entry["resolved_url"].startswith(origin + "/media/")
+               for entry in listed)

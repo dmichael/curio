@@ -1,0 +1,21 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "local-environment"
+description = "Local home path, private DNS suffix or coding session URL"
+regex = '''(?i)(/Users/[a-z0-9_.-]+/|/home/[a-z0-9_.-]+/|[a-z0-9-]+\.localdomain\b|ampcode\.com/threads/T-[0-9a-f-]+)'''
+
+[[rules]]
+id = "tezos-account"
+description = "Use a generated Tezos fixture rather than a literal account"
+regex = '''\btz[1-4][1-9A-HJ-NP-Za-km-z]{33}\b'''
+[[rules.allowlists]]
+regexes = ['''^tz1burnburnburnburnburnburnburjAYjjX$''', '''^tz1a{33}$''']
+
+[[rules]]
+id = "evm-account"
+description = "Use a generated EVM fixture rather than a literal address"
+regex = '''(?i)\b0x[0-9a-f]{40}\b'''
+[[rules.allowlists]]
+regexes = ['''^0x0{40}$''', '''^0x(Ab){20}$''']

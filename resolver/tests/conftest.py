@@ -6,6 +6,16 @@ from resolver import app as app_module
 app_module.get_settings.cache_clear()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def isolated_library(tmp_path_factory):
+    # Resolver startup now migrates the configured library before the first request.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("RESOLVER_STATIC_ROOT", str(tmp_path_factory.mktemp("library")))
+        app_module.get_settings.cache_clear()
+        yield
+    app_module.get_settings.cache_clear()
+
+
 @pytest.fixture(scope="session")
 def http_client():
     """One TestClient for the whole run. The MCP session manager driven by the

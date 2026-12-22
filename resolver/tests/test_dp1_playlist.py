@@ -5,6 +5,7 @@ import re
 import uuid
 
 import pytest
+from sqlalchemy import event
 
 from resolver import operations
 from resolver.config import Settings, get_settings
@@ -139,6 +140,44 @@ def test_playlist_shape_matches_dp1(tmp_path):
     assert len(playlist["slug"]) <= 64
 
 
+@pytest.mark.parametrize("pairs", [1, 10])
+def test_playlist_batches_mixed_refs_and_preserves_duplicates(tmp_path, pairs):
+    store = _store(tmp_path)
+    settings = _settings(tmp_path)
+    refs = []
+    paths = []
+    for i in range(pairs):
+        native = f"ipfs://bafyART{i}/art.mp4"
+        static = f"https://art.example/{i}.png"
+        entry = store.put(b"image", media_type="image/png", filename=None, source_ref=static)
+        for ref, path, media_type in (
+            (native, f"/ipfs/bafyART{i}/art.mp4", "video/mp4"),
+            (static, f"/media/{entry['id']}.png", "image/png"),
+        ):
+            store.record_resolution(canonical_ref=ref, ref=ref, final_ref=ref, media_path=path,
+                                    status=ResolutionStatus.READY, media_type=media_type)
+            refs.append(ref)
+            paths.append(path)
+    refs = refs[::-1] + ["https://gateway.example/ipfs/bafyART0/art.mp4"]
+    paths = paths[::-1] + [paths[0]]
+    selects = []
+
+    @event.listens_for(store.engine, "before_cursor_execute")
+    def count_selects(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("SELECT"):
+            selects.append(statement)
+
+    origin = "https://curio.example"
+    playlist = operations.dp1_playlist(refs, settings, origin)
+    assert [item["source"] for item in playlist["items"]] == [origin + path for path in paths]
+    assert len({item["id"] for item in playlist["items"]}) == len(refs)
+    assert len(selects) == 2
+
+    (store.objects / str(entry["digest"])).unlink()
+    with pytest.raises(ValueError, match=re.escape(refs[0])):
+        operations.dp1_playlist(refs, settings, origin)
+
+
 def test_unknown_ref_raises_naming_it(tmp_path):
     settings = _settings(tmp_path)
     with pytest.raises(ValueError, match=re.escape("ipfs://bafyUNKNOWN/art.png")):
@@ -233,6 +272,12 @@ async def test_mcp_tool_returns_playlist(tmp_path, monkeypatch):
 
     assert playlist["items"][0]["display"] == {"loop": True}
     get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("refs,duration", [([], None), (["x"], 0), (["x"], -1)])
+async def test_mcp_playlist_rejects_invalid_inputs(refs, duration):
+    with pytest.raises(Exception, match="at least one ref and a positive duration"):
+        await mcp.call_tool("dp1_playlist", {"refs": refs, "duration": duration})
 
 
 async def test_mcp_tool_raises_on_unknown_ref(tmp_path, monkeypatch):

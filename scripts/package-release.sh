@@ -27,14 +27,18 @@ image_version=$(git show "$VERSION:appliance/compose.yaml" | awk '/image: curio-
     || { echo "tagged resolver image version $image_version does not match package version $package_version" >&2; exit 1; }
 
 mkdir -p dist
-rm -f dist/curio-appliance.tar.gz dist/curio-appliance.tar.gz.sha256 dist/install.sh
+rm -f dist/curio-appliance.tar.gz dist/curio-appliance.tar.gz.sha256 dist/install.sh \
+    dist/curio-runtime.tar.gz dist/curio-runtime.tar.gz.sha256
 git archive --format=tar.gz --prefix=curio/ \
     --output=dist/curio-appliance.tar.gz "$VERSION"
+git archive --format=tar.gz --output=dist/curio-runtime.tar.gz "$VERSION" \
+    appliance/install.sh appliance/compose.yaml appliance/kubo-init.sh appliance/curio
 git show "$VERSION:install.sh" >dist/install.sh
 chmod 0755 dist/install.sh
 (
     cd dist
     sha256sum curio-appliance.tar.gz >curio-appliance.tar.gz.sha256
+    sha256sum curio-runtime.tar.gz >curio-runtime.tar.gz.sha256
 )
 printf '%s\n' "$VERSION" >dist/VERSION
 

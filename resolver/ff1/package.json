@@ -1,0 +1,7 @@
+{
+  "name": "curio-ff1",
+  "private": true,
+  "dependencies": {
+    "@feralfile/cli": "4.7.1"
+  }
+}

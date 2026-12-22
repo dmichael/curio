@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from importlib import metadata
+from pathlib import Path
 from urllib.parse import urlencode
 
 import httpx
@@ -19,8 +20,9 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile
 
-from . import operations, web
+from . import ff1, inventory, operations, web
 from .config import get_settings
+from .database import library_engine
 from .favorites import (
     DuplicateFavorite,
     FavoriteNotFound,
@@ -29,6 +31,7 @@ from .favorites import (
     get_favorites,
     list_resolved,
 )
+from .fixups import strip_display_extension
 from .health import gateway_health
 from .library import library_status
 from .mcp_server import mcp, set_client
@@ -47,6 +50,7 @@ from .wallets import list_wallet_tokens
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    library_engine(Path(get_settings().static_root))
     # Redirects are deliberately handled by source adapters; an HTTP client's
     # implicit redirect would bypass per-target SSRF validation.
     app.state.client = httpx.AsyncClient(
@@ -56,9 +60,12 @@ async def lifespan(app: FastAPI):
     # A mounted sub-app's own lifespan never runs; the MCP session manager
     # must be driven from the host lifespan.
     async with mcp.session_manager.run():
+        inventory.resume(get_settings(), app.state.client)
         try:
             yield
         finally:
+            await inventory.cancel()
+            await ff1.close()
             await app.state.client.aclose()
 
 
@@ -129,7 +136,7 @@ async def display_resolve(request: Request):
     settings = get_settings()
     origin = request_origin(request)
     # CSRF follows the origin in the browser's address bar, which may differ
-    # from Curio's configured media origin (for example siskin.local in the
+    # from Curio's configured media origin (for example curio.local in the
     # browser while FF1-facing URLs use the appliance's IP address).
     browser_origin = effective_origin(request, "", settings.trusted_proxy_cidrs)
     submitted_origins = request.headers.getlist("origin")
@@ -533,7 +540,7 @@ _MEDIA_CORS = {"access-control-allow-origin": "*"}
 async def media(file_id: str):
     settings = get_settings()
     item = StaticStore(settings.static_root, settings.static_cache_max_bytes).get(
-        _strip_display_extension(file_id)
+        strip_display_extension(file_id)
     )
     if item is None:
         return JSONResponse({"error": "media not found"}, status_code=404)
@@ -546,21 +553,10 @@ async def media(file_id: str):
     )
 
 
-def _strip_display_extension(path: str) -> str:
-    """Strip a minted display extension from a serving path's first (identity)
-    segment only. Identities (txids, CIDs, media ids) never contain a dot, so
-    this only ever removes an extension Curio appended at minting time —
-    a real manifest/inner path, which starts past the first "/", is untouched.
-    """
-    first, sep, rest = path.partition("/")
-    name, dot, _ext = first.rpartition(".")
-    return f"{name if dot else first}{sep}{rest}"
-
-
 async def _gateway_proxy(request: Request, backend: str, path: str):
     """One public origin for native gateways; backend ports stay private."""
     settings = get_settings()
-    path = _strip_display_extension(path)
+    path = strip_display_extension(path)
     base = settings.ipfs_internal if backend == "ipfs" else settings.arweave_internal
     upstream_path = f"/ipfs/{path}" if backend == "ipfs" else f"/{path}"
     url = f"{base.rstrip('/')}{upstream_path}"

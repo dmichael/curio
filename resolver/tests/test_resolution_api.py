@@ -1,12 +1,15 @@
 """POST records storage intent; GET only plays known references."""
 
+import hashlib
 import sqlite3
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import pytest
 
 from resolver import operations
 from resolver.config import Settings, get_settings
+from resolver.inventory import list_accounts
 from resolver.resolve import Resolved, resolve_ref
 from resolver.static_store import ResolutionStatus, StaticStore
 
@@ -168,6 +171,33 @@ def test_multipart_post_stores_upload_and_returned_ref_plays(http_client, tmp_pa
     media = http_client.get(playback.headers["location"])
     assert media.content == b"png-bytes"
     assert media.headers["content-type"] == "image/png"
+    assert http_client.post("/resolve", json={"ref": payload["ref"]}).status_code == 200
+
+    store = StaticStore(get_settings().static_root)
+    (store.objects / payload["integrity"]["digest"]).unlink()
+    assert http_client.get(playback.headers["location"]).status_code == 404
+    assert not operations.lookup_resolution(payload["ref"], get_settings())["playable"]
+    assert http_client.post("/resolve", json={"ref": payload["ref"]}).status_code == 422
+    repaired = http_client.post(
+        "/resolve", files={"file": ("piece.png", b"png-bytes", "image/png")}
+    )
+    assert repaired.json()["ref"] == payload["ref"]
+    assert operations.lookup_resolution(payload["ref"], get_settings())["playable"]
+    assert http_client.get(playback.headers["location"]).content == b"png-bytes"
+    get_settings.cache_clear()
+
+
+def test_binary_data_uri_round_trips_by_digest(http_client, tmp_path, monkeypatch):
+    monkeypatch.setenv("RESOLVER_STATIC_ROOT", str(tmp_path))
+    monkeypatch.setenv("RESOLVER_DATA_MAX_BYTES", "5")
+    get_settings.cache_clear()
+    expected = b"\x89PNG\xff"
+    ref = "data:sha256:" + hashlib.sha256(expected).hexdigest()
+    for source in ("data:image/png,%89%50%4E%47%FF", "data:image/png;base64,iVBOR/8=", ref):
+        response = http_client.post("/resolve", json={"ref": source})
+        assert response.status_code == 200
+        assert response.json()["ref"] == ref
+        assert http_client.get("/resolve", params={"ref": ref}).content == expected
     get_settings.cache_clear()
 
 
@@ -183,31 +213,43 @@ def test_multipart_post_over_cap_is_413(http_client, tmp_path, monkeypatch):
     get_settings.cache_clear()
 
 
-async def test_storage_intent_bypasses_evictable_cache_quota(tmp_path):
+@pytest.mark.parametrize("target", ["https://example.com/art.png", "data:image/png;base64,Zm91cg=="])
+async def test_store_preserves_final_media_but_preview_obeys_cache_quota(tmp_path, target):
+    ref = "https://example.com/token"
     settings = Settings(
         static_root=str(tmp_path / "media"),
         static_cache_max_bytes=3,
         static_max_bytes=16,
+        static_fetch_concurrency=1,
         ssrf_dns_check=False,
     )
 
-    def handler(_request):
+    def handler(request):
+        if str(request.url) == ref:
+            return httpx.Response(200, json={"image": target})
+        assert str(request.url) == target
         return httpx.Response(
             200, headers={"content-type": "image/png"}, content=b"four"
         )
 
+    store = StaticStore(settings.static_root, settings.static_cache_max_bytes)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        payload, stored = await operations.store_reference(
-            "https://example.com/art.png", settings, client, "http://curio"
-        )
+        preview = await operations.preview_reference(ref, settings, client, "http://curio")
+        assert not preview.resolved
+        assert "media cache admission failed" in (preview.note or "")
+        assert store.resolution(ref) is None
+        payload, stored = await operations.store_reference(ref, settings, client, "http://curio")
 
     assert stored and payload["status"] == "ready"
-    store = StaticStore(settings.static_root, settings.static_cache_max_bytes)
-    record = store.resolution("https://example.com/art.png")
+    record = store.resolution(ref)
+    expected_ref = "data:sha256:" + hashlib.sha256(b"four").hexdigest() if target.startswith("data:") else target
+    assert record["final_ref"] == expected_ref
     # media_path now carries a minted display extension (e.g. ".png"); media
     # ids are dot-free uuid4 hex, so the id is everything before the first dot.
     media_id = str(record["media_path"]).rsplit("/", 1)[-1].split(".", 1)[0]
-    assert store.get(media_id)[0]["storage_status"] == "stored"
+    entry, path = store.get(media_id)
+    assert entry["storage_status"] == "stored"
+    assert path.read_bytes() == b"four"
 
 
 def test_get_does_not_redirect_a_recorded_failure(http_client, tmp_path, monkeypatch):
@@ -262,15 +304,16 @@ def test_resolution_schema_migrates_existing_static_database(tmp_path):
             accessed_at TEXT NOT NULL
         )"""
     )
+    db.execute("INSERT INTO media VALUES ('old', 'sha', NULL, NULL, 1, 'kept', 'url', 't', 't')")
     db.execute("PRAGMA user_version = 1")
     db.commit()
     db.close()
 
-    store = StaticStore(str(root))
-    db = store._connection()
+    assert list_accounts(str(root)) == []
+    db = sqlite3.connect(path)
     try:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
-        columns = {row["name"] for row in db.execute("PRAGMA table_info(resolutions)")}
+        assert db.execute("SELECT storage_status FROM media WHERE id='old'").fetchone() == ("stored",)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(resolutions)")}
     finally:
         db.close()
     assert columns == {

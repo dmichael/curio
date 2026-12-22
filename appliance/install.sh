@@ -1,11 +1,10 @@
 #!/bin/sh
-# Per-user, no-sudo installer. Releases are immutable and `current` changes
-# only after the new release has started and passed its complete health check.
+# Per-user Linux installer for a pinned image or a source checkout.
 set -eu
 
 AR_IO_CORE_IMAGE='ghcr.io/ar-io/ar-io-core:f3032933c6039305bc5ecec0d486526c6d60d6ea@sha256:1155d2042870e6ba2c1457258765c16b762fe66026e4a42799abfca3b5d0d900'
 fail() { echo "curio install: $*" >&2; exit 1; }
-cleanup_stage() { [ -d "$1" ] && [ ! -L "$1" ] && find "$1" -depth -delete; }
+remove_tree() { [ -d "$1" ] && [ ! -L "$1" ] && find "$1" -depth -delete; }
 read_env() { awk -F= -v k="$2" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' "$1"; }
 valid_root() { case "$1" in /*) ;; *) return 1;; esac; [ "$1" != / ] || return 1; case "/$1/" in *'/../'*|*'/./'*|*[[:space:]]*) return 1;; esac; }
 valid_uint() { case "$1" in ''|*[!0-9]*) return 1;; esac; }
@@ -13,8 +12,7 @@ valid_uint() { case "$1" in ''|*[!0-9]*) return 1;; esac; }
 # Linux is the supported target. -T is important: plain mv follows a
 # destination directory symlink and nests .current inside its old release.
 switch_current() {
-    release=$1
-    ln -s "$release" "$app_root/.current-$$"
+    ln -s "$1" "$app_root/.current-$$" || return 1
     mv -Tf "$app_root/.current-$$" "$app_root/current"
 }
 
@@ -44,29 +42,110 @@ assert_state_owned() {
     [ -z "$foreign" ] || { echo "persistent state is not owned by the installing user: $foreign (fix ownership before rerunning)" >&2; return 1; }
 }
 
+compose() {
+    docker compose --project-name curio --env-file "$config_file" --file "$app_root/current/compose.yaml" "$@"
+}
+
+rehearse() {
+    # Use the candidate's own Python and migrations. Only the private copy is writable.
+    docker run --rm --pull never --network none -i --user "$(id -u):$(id -g)" \
+        -v "${snapshot:-$data_root}:/previous:ro" -e RESOLVER_FF1_ROOT=/previous/ff1 "$image" python - "$version" <<'PY'
+import shutil, sys, tempfile
+from importlib.metadata import version
+from pathlib import Path
+from resolver import ff1, inventory
+from resolver.database import library_engine
+
+if version('content-resolver') != sys.argv[1]:
+    sys.exit('Image version does not match the appliance release')
+with tempfile.TemporaryDirectory() as tmp:
+    # A cold WAL database may need to create shared memory when first opened.
+    for name in ('library.sqlite3', 'library.sqlite3-wal', 'library.sqlite3-journal'):
+        source = Path('/previous/media') / name
+        if source.exists():
+            shutil.copyfile(source, Path(tmp) / name)
+    inventory.list_accounts(tmp)
+    with library_engine(Path(tmp)).connect() as db:
+        if db.exec_driver_sql('PRAGMA integrity_check').scalar_one() != 'ok':
+            sys.exit('Library integrity check failed')
+    if ff1.state() not in ('paired', 'unpaired'):
+        sys.exit('Cannot read FF1 state')
+PY
+}
+
+snapshot_resolver() {
+    entries=$(cd "$data_root" && ls -d media ff1 overrides.toml favorites.json 2>/dev/null) || true
+    # Fail before stopping anything: a copy that fills the disk also starves Kubo and AR.IO.
+    need=$(cd "$data_root" && du -skc $entries | awk 'END {print $1}')
+    free=$(df -Pk "$app_root" | awk 'NR == 2 {print $4}')
+    # Across filesystems a rollback cannot rename: it also copies the failed state out.
+    [ "$(stat -c %d "$app_root" 2>/dev/null)" = "$(stat -c %d "$data_root" 2>/dev/null)" ] || need=$((need * 2))
+    [ "$free" -gt "$need" ] || fail "the pre-upgrade backup needs $need kB but $app_root has $free kB free; prune $app_root/backups"
+    stopped=1
+    compose stop resolver || return 1
+    mkdir -p "$app_root/backups" || return 1
+    snapshot=$(mktemp -d "$app_root/backups/pre-$version-XXXXXX") || return 1
+    # Made now, while there is space, so that a rollback only renames.
+    mkdir "$snapshot/failed" || return 1
+    printf '%s\n' "$prior_release" >"$snapshot/previous-release" || return 1
+    for entry in $entries; do
+        cp -a "$data_root/$entry" "$snapshot/" || return 1
+    done
+    echo "Resolver backup: $snapshot"
+}
+
+# Renames need no free space on one filesystem. The failed release's state
+# stays in the backup for diagnosis.
+restore_state() {
+    for entry in media ff1 overrides.toml favorites.json; do
+        [ -e "$snapshot/$entry" ] || continue
+        if [ -e "$data_root/$entry" ]; then mv "$data_root/$entry" "$snapshot/failed/" || return 1; fi
+        mv "$snapshot/$entry" "$data_root/" || return 1
+    done
+}
+
 rollback() {
-    reason=$1
-    echo "curio install: $reason" >&2
-    echo "curio install: new deployment diagnostics follow:" >&2
-    docker compose --project-name curio --env-file "$config_file" --file "$new_compose" ps --all >&2 || true
-    docker compose --project-name curio --env-file "$config_file" --file "$new_compose" logs --no-color >&2 || true
-    # A failed first deployment must not leave a running partial project;
-    # likewise stop the failed new graph before restoring the old release.
-    docker compose --project-name curio --env-file "$config_file" --file "$new_compose" down --remove-orphans >&2 || true
-    if [ -n "$prior_release" ]; then
-        echo "curio install: restoring previous release $prior_release" >&2
-        switch_current "$prior_release"
-        docker compose --project-name curio --env-file "$config_file" --file "$app_root/current/compose.yaml" up -d --wait --wait-timeout "$health_timeout" >&2 || \
-            echo "curio install: previous deployment could not be restored automatically; diagnostics above were preserved" >&2
-    else
+    echo "curio install: rolling back; diagnostics of the failed deployment follow:" >&2
+    compose ps --all >&2 || true
+    compose logs --no-color --tail 50 >&2 || true
+    if [ -z "$prior_release" ]; then
         # Do not report a failed first deploy as installed.
+        compose down --remove-orphans >&2 || true
         rm -f "$app_root/current"
+        return
     fi
-    exit 1
+    compose stop resolver >&2 || fail "cannot stop the resolver; rerun the installer to finish the rollback"
+    restore_state || fail "cannot restore state from $snapshot; the resolver is stopped. Fix the error above and rerun the installer to finish the rollback"
+    echo "curio install: restoring previous release $prior_release" >&2
+    switch_current "$prior_release" || fail "cannot switch back to $prior_release; rerun the installer to finish the rollback"
+    rm -f "$pending"
+    compose up -d --no-build --wait --wait-timeout "$health_timeout" --remove-orphans >&2 || \
+        echo "curio install: the previous release and its state are back, but it did not become healthy. If the disk is full, remove $snapshot/failed, then run: curio start" >&2
+    # The failed build has no further use. Its state stays in the backup.
+    [ -z "${built:-}" ] || docker image rm "$built" >/dev/null 2>&1 || true
+}
+
+# Every exit runs this. An attempt that never switched releases leaves no
+# trace; one that did is rolled back.
+finish() {
+    status=$?
+    trap - EXIT; trap '' HUP INT TERM
+    case $phase in
+        attempt)
+            remove_tree "$stage" || true; remove_tree "$app_root/$release" || true
+            [ -z "$snapshot" ] || remove_tree "$snapshot" || true
+            [ -z "$built" ] || docker image rm "$built" >/dev/null 2>&1 || true
+            [ -z "$stopped" ] || compose start resolver >&2 || echo "curio install: could not restart the resolver; run: curio start" >&2
+            ;;
+        switched) rollback;;
+    esac
+    exit "$status"
 }
 
 main() {
     [ "$(uname -s)" = Linux ] || fail "Curio can only be installed on Linux"
+    health_timeout=${CURIO_HEALTH_TIMEOUT:-600}
+    valid_uint "$health_timeout" && [ "$health_timeout" -gt 0 ] || fail "CURIO_HEALTH_TIMEOUT must be positive seconds"
     command -v docker >/dev/null 2>&1 || fail "a user-accessible Docker runtime is required"
     script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd)
     source_root=$(CDPATH= cd "$script_dir/.." && pwd)
@@ -112,35 +191,77 @@ EOF
     valid_root "$app_root" && valid_root "$data_root" || fail "configured roots are unsafe"
     grep -q '^CURIO_HOST_UID=[0-9][0-9]*$' "$config_file" || fail "CURIO_HOST_UID is required"
     grep -q '^CURIO_HOST_GID=[0-9][0-9]*$' "$config_file" || fail "CURIO_HOST_GID is required"
+    # Only the installer holding this lock may recover an interrupted upgrade.
+    command -v flock >/dev/null || fail "flock (util-linux) is required"
+    mkdir -p "$app_root"
+    exec 9>"$app_root/install.lock"
+    flock -n 9 || fail "another Curio installation is running"
+    pending="$app_root/rollback-pending"
+    if [ -L "$pending" ]; then
+        snapshot=$(readlink "$pending")
+        prior_release=$(cat "$snapshot/previous-release") || fail "$pending names an unreadable backup; restore the state by hand, then remove it"
+        rollback
+        fail "finished the rollback an earlier run left incomplete; rerun to upgrade"
+    fi
     # Historical Redis/Envoy/retained directories are intentionally untouched.
     mkdir -p "$app_root/releases" "$data_root/ipfs" "$data_root/ar-io" "$data_root/media"
     chmod 700 "$data_root"; assert_state_owned || fail "persistent state ownership check failed"
     ensure_start_height "$data_root/ar-io/start-height.env"
     assert_state_owned || fail "persistent state ownership check failed"
 
-    version=$(awk -F '"' '/^version = / {print $2; exit}' "$source_root/resolver/pyproject.toml")
+    image=${CURIO_RESOLVER_IMAGE:-}
+    if [ -n "$image" ]; then
+        printf '%s' "$image" | grep -Eq '^[a-zA-Z0-9._:/-]+@sha256:[0-9a-f]{64}$' || fail "CURIO_RESOLVER_IMAGE must include an immutable @sha256 digest"
+        version=$(awk -F: '/image: curio-resolver:/{print $3; exit}' "$script_dir/compose.yaml")
+        docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
+    else
+        version=$(awk -F '"' '/^version = / {print $2; exit}' "$source_root/resolver/pyproject.toml")
+    fi
     [ -n "$version" ] || fail "cannot determine package version"
-    release="releases/$version-$(date +%s)-$$"; stage="$app_root/.stage-$$"
-    trap 'cleanup_stage "$stage"' EXIT HUP INT TERM
-    mkdir "$stage"; install -m 0644 "$script_dir/compose.yaml" "$stage/compose.yaml"; install -m 0755 "$script_dir/kubo-init.sh" "$stage/kubo-init.sh"; install -m 0755 "$script_dir/curio" "$stage/curio"; install -m 0755 "$source_root/install.sh" "$stage/install.sh"
-    cp -R "$source_root/resolver" "$stage/resolver"; printf '%s\n' "$version" >"$stage/VERSION"
-    mv "$stage" "$app_root/$release"; trap - EXIT HUP INT TERM
+    name="$version-$(date +%s)-$$"; release="releases/$name"; stage="$app_root/.stage-$$"
+    phase=attempt; snapshot=; built=; stopped=
+    trap finish EXIT; trap 'echo "curio install: interrupted" >&2; exit 130' HUP INT TERM
+    mkdir "$stage"
+    install -m 0755 "$script_dir/kubo-init.sh" "$script_dir/curio" "$stage/"
+    printf '%s\n' "$version" >"$stage/VERSION"
+    if [ -z "$image" ]; then
+        install -m 0755 "$source_root/install.sh" "$stage/install.sh"
+        # One tag per release: rebuilding a version must not replace the image
+        # an earlier release of that version rolls back to.
+        image="curio-resolver:$name"
+        docker build -t "$image" "$source_root/resolver" || fail "resolver image build failed"
+        built=$image
+    fi
+    sed "s|image: curio-resolver:.*|image: $image|" "$script_dir/compose.yaml" >"$stage/compose.yaml"
+    docker compose --project-name curio --env-file "$config_file" --file "$stage/compose.yaml" config --quiet || fail "Compose configuration failed"
     prior_release=
     if [ -e "$app_root/current" ] || [ -L "$app_root/current" ]; then
         [ -L "$app_root/current" ] || fail "$app_root/current is not an installer-managed symlink"
         prior_release=$(readlink "$app_root/current")
         case "$prior_release" in releases/*) ;; *) fail "$app_root/current has an unsafe target";; esac
     fi
-    switch_current "$release"
-    new_compose="$app_root/current/compose.yaml"
-    health_timeout=${CURIO_HEALTH_TIMEOUT:-600}; valid_uint "$health_timeout" || rollback "CURIO_HEALTH_TIMEOUT must be seconds"
-    docker compose --project-name curio --env-file "$config_file" --file "$new_compose" config --quiet || rollback "Compose configuration failed"
-    docker compose --project-name curio --env-file "$config_file" --file "$new_compose" build resolver || rollback "resolver image build failed"
+    if [ -n "$prior_release" ] && cmp -s "$stage/compose.yaml" "$app_root/current/compose.yaml" &&
+        cmp -s "$stage/kubo-init.sh" "$app_root/current/kubo-init.sh" && cmp -s "$stage/curio" "$app_root/current/curio"; then
+        compose up -d --no-build --wait --wait-timeout "$health_timeout"
+        echo "Curio $version already installed and healthy."
+        return
+    fi
+    mv "$stage" "$app_root/$release"
+    if [ -n "$prior_release" ]; then snapshot_resolver || fail "resolver backup failed"; fi
+    rehearse || fail "resolver rehearsal failed"
+    # From here until the new release is healthy the upgrade is pending. This
+    # run rolls it back on any exit; if it cannot, the marker makes the next
+    # run do so instead of trusting a release with partly restored state.
+    phase=switched
+    [ -z "$snapshot" ] || ln -s "$snapshot" "$pending" || fail "cannot record the pending upgrade"
+    switch_current "$release" || fail "release switch failed"
     echo "Waiting up to ${health_timeout}s for all Curio services..."
     # Remove services absent from this release (for example, the former
-    # Redis/Envoy/retained graph). Rollback below starts the prior graph again.
-    docker compose --project-name curio --env-file "$config_file" --file "$new_compose" up -d --wait --wait-timeout "$health_timeout" --remove-orphans || rollback "Compose start or health check failed"
-    assert_state_owned || rollback "persistent state ownership check failed after start"
+    # Redis/Envoy/retained graph). A rollback starts the prior graph again.
+    compose up -d --no-build --wait --wait-timeout "$health_timeout" --remove-orphans || fail "Compose start or health check failed"
+    assert_state_owned || fail "persistent state ownership check failed after start"
+    rm -f "$pending"; phase=done
+    [ -z "$snapshot" ] || rmdir "$snapshot/failed" || true
     install -m 0755 "$script_dir/curio" "$bin_home/curio"
     port=$(read_env "$config_file" CURIO_PORT); [ -n "$port" ] || port=8090
     echo "Curio $version installed and healthy. Add $bin_home to PATH, then run: curio status"

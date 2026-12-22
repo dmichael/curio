@@ -53,6 +53,31 @@ async def test_seed_keeps_http_and_data_metadata_on_final_native_planes(tmp_path
     assert any("/api/v0/pin/add" in request for request in seen)
 
 
+async def test_seed_shared_directory_pins_once_and_catalogues_both_paths(tmp_path):
+    settings = Settings(static_root=str(tmp_path), ssrf_dns_check=False)
+    refs = ["ipfs://bafyDIR/a.png", "ipfs://bafyDIR/b.png"]
+    pins = []
+
+    def handler(request):
+        if request.url.path.endswith("/nft"):
+            return httpx.Response(200, json={"items": [{"metadata": {"image": r}} for r in refs]})
+        if request.url.path == "/api/v0/pin/add":
+            pins.append(request.url.params["arg"])
+            return httpx.Response(200, json={"Pins": ["bafyDIR"]})
+        assert request.method == "HEAD"
+        return httpx.Response(200, headers={"content-type": "image/png"})
+
+    job = SeedJob(id="shared", ref=ETH_ADDR, chain="ethereum", address=ETH_ADDR)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await run_seed(job, settings, client)
+    assert job.status == "done" and not job.failed, job.errors
+    assert pins == ["/ipfs/bafyDIR"]
+    store = StaticStore(settings.static_root)
+    assert [store.resolution(r)["media_path"] for r in refs] == [
+        "/ipfs/bafyDIR/a.png", "/ipfs/bafyDIR/b.png"
+    ]
+
+
 async def test_seed_stores_native_html_and_records_live_dependency(tmp_path):
     txid = "H" * 43
     settings = Settings(

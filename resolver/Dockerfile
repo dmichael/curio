@@ -1,8 +1,20 @@
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS ff1
+WORKDIR /opt/ff1
+COPY ff1/package*.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+
 FROM python:3.13.11-slim-bookworm@sha256:20080e807bfc404f8450b185cf0fc95d553462673598549613735f70a5b4d5d0
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PATH="/opt/ff1/node_modules/.bin:${PATH}" \
+    RESOLVER_FF1_ROOT=/state/ff1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
+
+COPY --from=ff1 /usr/local/bin/node /usr/local/bin/node
+COPY --from=ff1 /opt/ff1/node_modules /opt/ff1/node_modules
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/* && ff-cli --version
 
 RUN groupadd --gid 10001 curio \
     && useradd --uid 10001 --gid 10001 --home-dir /nonexistent \

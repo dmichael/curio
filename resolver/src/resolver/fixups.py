@@ -62,6 +62,20 @@ def ext_from_content_type(content_type: str | None) -> str | None:
     return CONTENT_TYPE_EXT.get(content_type.split(";", 1)[0].strip().lower())
 
 
+def strip_display_extension(path: str) -> str:
+    """Remove only the identity's display suffix, preserving inner paths."""
+    first, sep, rest = path.partition("/")
+    name, dot, _ext = first.rpartition(".")
+    return f"{name if dot else first}{sep}{rest}"
+
+
+def static_media_id(url: str) -> str | None:
+    path = urlparse(url).path
+    if not path.startswith("/media/"):
+        return None
+    return strip_display_extension(path.removeprefix("/media/"))
+
+
 def mint_display_extension(media_path: str, media_type: str | None) -> str:
     """Append the extension implied by media_type to a bare Curio identity
     path: /arweave/<txid>, /ipfs/<cid>, or /media/<id>, with no inner path

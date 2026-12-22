@@ -31,17 +31,16 @@ import httpx
 from .arweave_cache import store_arweave
 from .config import Settings
 from .library import ingest_url, track_task
-from .operations import record_result
+from .operations import record_result, store_static
 from .refs import arweave_parts, ipfs_parts
-from .resolve import Resolved, external_url_ok, resolve_ref, storage_intent
-from .static_store import StaticStore
+from .resolve import Resolved, external_url_ok, resolve_ref
 from .wallets import (
-    _check_scope,
-    _enumerator,
-    _media_refs,
-    _resolve_wallet,
-    _same_address,
     classify_wallet,
+    discover_items,
+    media_refs,
+    resolve_wallet_address,
+    same_wallet_address,
+    validate_wallet_scope,
 )
 
 _MAX_ERRORS = 20  # job JSON keeps a sample; the service log gets everything
@@ -119,7 +118,7 @@ async def start_seed(
     chain = classify_wallet(ref)
     if chain is None:
         return None
-    _check_scope(ref, chain, scope)
+    validate_wallet_scope(ref, chain, scope)
 
     running = [job for job in _JOBS.values() if job.status == "running"]
     for job in running:
@@ -131,16 +130,14 @@ async def start_seed(
         ):
             return job  # same spelling — duplicate without resolving
 
-    # Contract refs are already the address to enumerate; a name lookup
-    # would answer with an account, not the contract.
-    address = ref if scope == "contract" else await _resolve_wallet(ref, chain, settings, client)
+    address = await resolve_wallet_address(ref, chain, scope, settings, client)
     for job in running:
         if (
             job.chain == chain
             and job.scope == scope
             and job.include_burned == include_burned
             and job.address is not None
-            and _same_address(chain, job.address, address)
+            and same_wallet_address(chain, job.address, address)
         ):
             return job  # already seeding this wallet under another spelling
     if len(running) >= settings.seed_max_active:
@@ -203,29 +200,21 @@ async def _run_seed_inner(
     limit: int | None = None,
 ) -> None:
     # job.address was resolved by start_seed, before admission control.
-    items = _enumerator(job.chain, job.scope, job.include_burned)
-    iterator = (
-        items(job.address, settings, client, limit=limit)
-        if job.chain == "ethereum"
-        else items(job.address, settings, client)
-    )
     refs: dict[str, None] = {}
     # Resolve every discovered input before deciding its storage plane. A
     # collection often supplies HTTP/data metadata whose final artifact is
     # IPFS or Arweave; retaining the metadata document is not enough.
-    async for item in iterator:
+    async for item in discover_items(job.chain, job.address, settings, client, scope=job.scope,
+                                     include_burned=job.include_burned, limit=limit):
         job.tokens += 1
-        for ref in _media_refs(item):
+        for ref in media_refs(item):
             job.refs_found += 1
             refs[ref] = None
-        if limit is not None and job.tokens >= limit:
-            break
 
     sem = asyncio.Semaphore(settings.seed_concurrency)
-    native_refs: set[str] = set()
-    native_refs_lock = asyncio.Lock()
+    native_jobs: dict[str, asyncio.Task[bool]] = {}
     await asyncio.gather(
-        *(_store_ref(ref, job, settings, client, sem, native_refs, native_refs_lock) for ref in refs),
+        *(_store_ref(ref, job, settings, client, sem, native_jobs) for ref in refs),
     )
 
 
@@ -372,8 +361,7 @@ async def _record_stored_ref(
     """Record a seed result so the submitted reference is playable through GET."""
     if not result.resolved:
         async with sem:
-            with storage_intent():
-                result = await resolve_ref(ref, settings, client)
+            result = await resolve_ref(ref, settings, client, preserve=True)
     if not result.resolved:
         # The source-native operation still succeeded. Some tests and unusual
         # gateways do not make a newly stored artifact immediately probeable;
@@ -393,13 +381,12 @@ async def _record_stored_ref(
 
 async def _store_ref(
     ref: str, job: SeedJob, settings: Settings, client: httpx.AsyncClient, sem: asyncio.Semaphore,
-    native_refs: set[str], native_refs_lock: asyncio.Lock,
+    native_jobs: dict[str, asyncio.Task[bool]],
 ) -> None:
     """Store a discovered reference on the final artifact's native plane."""
     try:
         async with sem:
-            with storage_intent():
-                result = await resolve_ref(ref, settings, client)
+            result = await resolve_ref(ref, settings, client, preserve=True)
     except (httpx.HTTPError, ValueError) as exc:
         job.failed += 1
         _note_error(job, f"store {ref}: {type(exc).__name__}: {exc}")
@@ -407,37 +394,28 @@ async def _store_ref(
     final_ref = result.final_ref
     ipfs = ipfs_parts(final_ref) if final_ref else None
     arweave = arweave_parts(final_ref) if final_ref else None
-    # Runtime HTML is stored like any other primary artifact, while callers
-    # continue to see its honest live-dependent status.
-    # A CID pin covers every file below that CID; Arweave paths and static
-    # artifacts remain distinct identities.
-    native_key = f"ipfs:{ipfs[0]}" if ipfs else final_ref
-    async with native_refs_lock:
-        if native_key in native_refs:
+    # Share the storage operation, not the catalogue entry: a single CID
+    # pin can cover many paths. Publish the task before the first await.
+    if (result.source_kind == "ipfs" and ipfs) or (result.source_kind == "arweave" and arweave):
+        key = f"ipfs:{ipfs[0]}" if ipfs else final_ref
+        if key in native_jobs:
             job.skipped += 1
-            return
-        native_refs.add(native_key)
-    # A seed's storage intent may make a cold IPFS/Arweave artifact locally
-    # servable. This is limited to an already-recognized native final
-    # ref; arbitrary HTTP/data bodies never enter Kubo.
-    if result.source_kind == "ipfs" and ipfs is not None:
-        cid, path = ipfs
-        sources = [ref] if not path.strip("/") and ref.startswith(("http://", "https://")) else []
-        if await _pin_cid(cid, sources, job, settings, client, sem):
-            await _record_stored_ref(ref, result, job, settings, client, sem)
-        return
-    if result.source_kind == "arweave" and arweave is not None:
-        if await _store_txid(*arweave, job, settings, client, sem):
+        elif ipfs:
+            cid, path = ipfs
+            sources = [ref] if not path.strip("/") and ref.startswith(("http://", "https://")) else []
+            native_jobs[key] = asyncio.create_task(_pin_cid(cid, sources, job, settings, client, sem))
+        else:
+            native_jobs[key] = asyncio.create_task(_store_txid(*arweave, job, settings, client, sem))
+        if await native_jobs[key]:
             await _record_stored_ref(ref, result, job, settings, client, sem)
         return
     if not result.resolved:
         job.failed += 1
         _note_error(job, f"store {ref}: final artifact is unavailable")
         return
-    if result.source_kind in {"http", "data", "upload"} and "/media/" in result.resolved_url:
-        if StaticStore(settings.static_root, settings.static_cache_max_bytes).store(result.resolved_url.rsplit("/", 1)[-1]):
-            job.captured += 1
-            await _record_stored_ref(ref, result, job, settings, client, sem)
-            return
+    if store_static(result, settings):
+        job.captured += 1
+        await _record_stored_ref(ref, result, job, settings, client, sem)
+        return
     job.failed += 1
     _note_error(job, f"store {ref}: final source has no promotable native artifact")

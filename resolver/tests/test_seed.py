@@ -179,8 +179,8 @@ async def test_ens_name_resolves_via_bens():
 async def test_tezos_domain_seed_uses_tzkt():
     balances_url = (
         "http://tzkt.internal/v1/tokens/balances"
-        f"?account={TZ_ADDR}&balance.gt=0&token.standard=fa2&offset=0&limit=200"
-        "&select=token.contract.address+as+contract%2Ctoken.tokenId+as+tokenId%2Ctoken.metadata+as+metadata%2Cbalance"
+        f"?account={TZ_ADDR}&balance.gt=0&token.standard=fa2&sort.asc=id&limit=200"
+        "&select=id%2Ctoken.contract.address+as+contract%2Ctoken.tokenId+as+tokenId%2Ctoken.metadata+as+metadata%2Cbalance"
     )
     routes = {
         "http://tzkt.internal/v1/domains?name=alice.tez": {

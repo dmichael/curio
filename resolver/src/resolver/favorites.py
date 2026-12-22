@@ -31,12 +31,17 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
+from sqlalchemy.exc import SQLAlchemyError
 
 from .config import Settings
+from .fixups import infer_playback_method
+from .overrides import get_registry
 from .refs import canonical_ref_key
-from .resolve import resolve_ref
+from .resolve import Resolved, resolve_ref
+from .static_store import ResolutionStatus, StaticStore, playable
 
 _log = logging.getLogger("resolver.favorites")
 
@@ -202,10 +207,33 @@ def _parse(text: str) -> dict[str, dict[str, Any]]:
 
 
 async def _resolved(
-    record: dict[str, Any], settings: Settings, client: httpx.AsyncClient, origin: str | None = None
+    record: dict[str, Any], settings: Settings, client: httpx.AsyncClient, origin: str | None,
+    stored: dict[str, Any] | None,
 ) -> dict[str, Any]:
     try:
-        result = await resolve_ref(record["ref"], settings, client, origin=origin)
+        ref = record["ref"]
+        if (
+            stored is not None and playable(stored)
+            # An indirect route may have come from an override, but the
+            # catalogue cannot disclose that provenance or recover the title.
+            and record["key"] == canonical_ref_key(stored["final_ref"])
+            and urlsplit(ref).query == urlsplit(stored["ref"]).query
+            and not (settings.overrides_path and get_registry(settings.overrides_path).lookup(ref))
+        ):
+            path = stored["media_path"]
+            arweave = path.startswith("/arweave/")
+            base = settings.arweave_public_base if arweave else settings.ipfs_public_base
+            media_type = (stored["media_type"] or "").split(";", 1)[0].strip().lower()
+            if ref.startswith(("upload:sha256:", "data:sha256:")):
+                method = "send" if stored["status"] == ResolutionStatus.LIVE_DEPENDENT else "play"
+            elif media_type == "text/html":
+                method = "send"
+            else:
+                method = "play" if arweave else infer_playback_method(stored["final_ref"])
+            result = Resolved(ref, f"{(origin or base).rstrip('/')}{path}", method, None, True,
+                              final_ref=stored["final_ref"])
+        else:
+            result = await resolve_ref(ref, settings, client, origin=origin)
     except Exception:
         return {
             **record, "resolved": False, "resolved_url": None, "playback_method": None,
@@ -226,15 +254,25 @@ async def _resolved(
 async def list_resolved(
     favorites: Favorites, settings: Settings, client: httpx.AsyncClient, origin: str | None = None
 ) -> list[dict[str, Any]]:
-    """Every favorite with its live resolution attached.
+    """Every favorite with its playback route attached.
 
     Favorites are the browse surface, so the list answers "what do I hand
     the renderer" directly instead of requiring a /resolve round trip per
-    pick. Resolutions run concurrently, and a failure degrades only its own
-    entry (resolved: false) — one dead ref must not stall the list.
+    pick. Picks without a usable catalogue route resolve concurrently, and
+    a failure degrades only its own entry (resolved: false).
     """
     records = favorites.list_favorites()
-    return list(await asyncio.gather(*(_resolved(r, settings, client, origin) for r in records)))
+    if not records:
+        return []
+    try:
+        store = StaticStore(settings.static_root, settings.static_cache_max_bytes)
+        catalogue = store.resolutions(record["key"] for record in records)
+    except (SQLAlchemyError, OSError):
+        _log.warning("favorites catalogue unavailable; resolving live", exc_info=True)
+        catalogue = {}
+    return list(await asyncio.gather(*(
+        _resolved(r, settings, client, origin, catalogue.get(r["key"])) for r in records
+    )))
 
 
 @lru_cache

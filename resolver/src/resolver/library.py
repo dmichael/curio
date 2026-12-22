@@ -196,12 +196,12 @@ async def _arweave_status(settings: Settings, client: httpx.AsyncClient) -> dict
     sem = asyncio.Semaphore(settings.seed_concurrency)
 
     async def cached(txid: str) -> bool:
-        # X-Cache is the only Core cache introspection. A cold read has its
-        # own timeout because Core can retrieve data on demand.
+        # X-Cache is the only Core cache signal. Status should not wait for a
+        # cold retrieval, even though Core can fetch on demand.
         async with sem:
             try:
                 response = await client.head(
-                    f"{settings.arweave_internal}/{txid}", timeout=settings.arweave_cold_timeout
+                    f"{settings.arweave_internal}/{txid}", timeout=_STATUS_TIMEOUT
                 )
                 return response.headers.get("x-cache", "").upper().startswith("HIT")
             except httpx.HTTPError:

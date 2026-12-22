@@ -4,6 +4,7 @@ import socket
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
+from alembic import command
 
 from resolver.config import Settings
 from resolver.resolve import resolve_ref
@@ -38,6 +39,25 @@ def test_static_duplicate_file_consumes_temporary(tmp_path):
     assert not temporary.exists()
 
 
+def test_eviction_preserves_digest_stored_after_commit(tmp_path, monkeypatch):
+    store = StaticStore(str(tmp_path), cache_max_bytes=1)
+    other = StaticStore(str(tmp_path), cache_max_bytes=1)
+    store.put(b"a", media_type=None, filename=None, source_ref="preview")
+    cleanup = store._remove_unreferenced
+    saved = {}
+
+    def interleave(db, digests):
+        saved.update(other.put(b"a", media_type=None, filename=None,
+                               source_ref="upload", storage_status="stored"))
+        cleanup(db, digests)
+
+    monkeypatch.setattr(store, "_remove_unreferenced", interleave)
+    store.put(b"b", media_type=None, filename=None, source_ref="next")
+    record, path = other.get(saved["id"])
+    assert record["storage_status"] == "stored"
+    assert path.read_bytes() == b"a"
+
+
 def test_static_keep_survives_store_reopen(tmp_path):
     store = StaticStore(str(tmp_path))
     item = store.put(b"original", media_type="image/png", filename="piece.png", source_ref="https://x")
@@ -54,11 +74,8 @@ def test_data_media_is_static_not_a_data_url(tmp_path):
                                             source_ref=source)
     reopened = StaticStore(str(tmp_path))
     assert reopened.get(str(entry["id"])) is not None
-    db = reopened._connection()
-    try:
-        stored = db.execute("SELECT source_ref FROM media WHERE id = ?", (entry["id"],)).fetchone()[0]
-    finally:
-        db.close()
+    with reopened.engine.connect() as db:
+        stored = db.exec_driver_sql("SELECT source_ref FROM media WHERE id = ?", (entry["id"],)).scalar_one()
     assert stored == f"data:sha256:{entry['digest']}"
 
 
@@ -101,21 +118,15 @@ def test_static_store_deduplicates_concurrent_identity_inserts(tmp_path):
         entries = list(pool.map(lambda _: put(), range(2)))
     assert {entry["id"] for entry in entries} == {entries[0]["id"]}
     store = StaticStore(str(tmp_path), cache_max_bytes=32)
-    db = store._connection()
-    try:
-        assert db.execute("SELECT COUNT(*) FROM media").fetchone()[0] == 1
-    finally:
-        db.close()
+    with store.engine.connect() as db:
+        assert db.exec_driver_sql("SELECT COUNT(*) FROM media").scalar_one() == 1
 
 
 def _open_cold_static_store(root: str, barrier, results) -> None:
     try:
         barrier.wait(timeout=10)
-        db = StaticStore(root)._connection()
-        try:
-            results.put((db.execute("PRAGMA journal_mode").fetchone()[0], None))
-        finally:
-            db.close()
+        with StaticStore(root).engine.connect() as db:
+            results.put((db.exec_driver_sql("PRAGMA journal_mode").scalar_one(), None))
     except Exception as error:
         results.put((None, repr(error)))
 
@@ -149,17 +160,16 @@ def test_static_store_repeated_concurrent_cold_starts(tmp_path):
 
 def test_static_store_initializes_schema_once_per_process(tmp_path, monkeypatch):
     calls = 0
-    migrate = StaticStore._migrate
+    upgrade = command.upgrade
 
-    def counted_migrate(self, db):
+    def counted_upgrade(config, revision):
         nonlocal calls
         calls += 1
-        migrate(self, db)
+        upgrade(config, revision)
 
-    monkeypatch.setattr(StaticStore, "_migrate", counted_migrate)
+    monkeypatch.setattr(command, "upgrade", counted_upgrade)
     for _ in range(2):
-        db = StaticStore(str(tmp_path))._connection()
-        db.close()
+        assert StaticStore(str(tmp_path)).resolution("missing") is None
     assert calls == 1
 
 

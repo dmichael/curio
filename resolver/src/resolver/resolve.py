@@ -3,7 +3,6 @@
 Mechanical (no network):
   - ipfs://CID/path, /ipfs/CID/path, https://<any-gw>/ipfs/CID  -> box IPFS gateway
   - ar://txid, https://arweave.net/txid                         -> box Arweave gateway
-  - direct http(s) media with a real extension                  -> passthrough
 
 Network (probes go to the INTERNAL gateways so the box's own
 pins/cache are used; consumers get the PUBLIC base):
@@ -12,6 +11,7 @@ pins/cache are used; consumers get the PUBLIC base):
   - tokenURI JSON       -> animation_url/artifactUri, else largest image by
     Content-Length -> recurse
   - data:application/json -> decoded inline metadata -> recurse
+  - direct HTTP and inline media -> Curio static store
   - verse.works/artworks/... and verse.works/items/ethereum/<contract>/<id>
     -> chain-first: get the contract address + token id (scraped from the
     artwork page, or already in the /items/ URL itself), call ERC-721
@@ -38,12 +38,14 @@ import html
 import json
 import re
 import tempfile
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote, urlparse, urlunparse
+from urllib.parse import quote, unquote, unquote_to_bytes, urlparse, urlunparse
 
 import httpx
 
@@ -62,9 +64,9 @@ from .refs import arweave_parts, ipfs_parts
 from .static_store import CacheQuotaError, ResolutionStatus, StaticStore, playable
 
 __all__ = [
+    "ResolutionFailure",
     "Resolved",
     "resolve_ref",
-    "storage_intent",
     "pick_media_field",
     "external_url_ok",
 ]
@@ -100,17 +102,6 @@ _MAX_DIR_CHILDREN = 8
 # resolver may run tests on multiple loops, hence the loop identity in the key.
 _STATIC_FETCH_LIMITERS: dict[tuple[int, int], asyncio.Semaphore] = {}
 _STATIC_FETCH_DEPTH: ContextVar[int] = ContextVar("static_fetch_depth", default=0)
-_STORAGE_INTENT: ContextVar[bool] = ContextVar("storage_intent", default=False)
-
-
-@contextmanager
-def storage_intent():
-    """Make final static artifacts non-evictable throughout recursive resolution."""
-    token = _STORAGE_INTENT.set(True)
-    try:
-        yield
-    finally:
-        _STORAGE_INTENT.reset(token)
 
 
 @asynccontextmanager
@@ -130,6 +121,10 @@ async def _static_fetch_slot(settings: Settings):
             yield
         finally:
             _STATIC_FETCH_DEPTH.reset(token)
+
+
+class ResolutionFailure(StrEnum):
+    PROBE_FAILED = "probe_failed"
 
 
 @dataclass
@@ -157,13 +152,28 @@ class Resolved:
     final_ref: str | None = None
     status: ResolutionStatus = ResolutionStatus.READY
     integrity: dict[str, str] | None = None
+    failure_reason: ResolutionFailure | None = None
 
     def __post_init__(self) -> None:
         if not self.resolved:
             self.status = ResolutionStatus.FAILED
 
+    @classmethod
+    def failed(
+        cls, ref: str, *, note: str, resolved_url: str | None = None,
+        playback_method: str = "play", provider: str | None = None,
+        title: str | None = None, source_kind: str | None = None,
+        final_ref: str | None = None, failure_reason: ResolutionFailure | None = None,
+    ) -> "Resolved":
+        return cls(
+            original_ref=ref, resolved_url=ref if resolved_url is None else resolved_url,
+            playback_method=playback_method, provider=provider, resolved=False, note=note,
+            title=title, source_kind=source_kind, final_ref=final_ref, failure_reason=failure_reason,
+        )
+
     def as_dict(self) -> dict[str, object]:
         payload = asdict(self)
+        payload.pop("failure_reason")
         payload["source_ref"] = self.final_ref
         # media_url is the product contract; resolved_url remains temporarily
         # for existing API consumers.
@@ -198,24 +208,30 @@ def _fetch_allowed(url: str, settings: Settings) -> bool:
     return safe_fetch.fetch_allowed(url, settings)
 
 
+async def _bounded_chunks(response: httpx.Response, limit: int) -> AsyncIterator[bytes]:
+    declared = response.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > limit:
+        raise ValueError(f"response larger than {limit} bytes")
+    size = 0
+    async for chunk in response.aiter_bytes(65536):
+        size += len(chunk)
+        if size > limit:
+            raise ValueError(f"response larger than {limit} bytes")
+        yield chunk
+
+
+async def _bounded_body(response: httpx.Response, limit: int) -> bytes:
+    return b"".join([chunk async for chunk in _bounded_chunks(response, limit)])
+
+
 async def _bounded_text(client: httpx.AsyncClient, url: str, max_bytes: int, settings: Settings) -> str:
     """GET a text body, refusing to buffer more than `max_bytes`."""
     arweave_internal = url.startswith(settings.arweave_internal.rstrip("/") + "/")
     timeout = settings.arweave_cold_timeout if arweave_internal else None
     async with _safe_stream(client, "GET", url, settings, timeout=timeout) as response:
         response.raise_for_status()
-        declared = response.headers.get("content-length")
-        if declared and declared.isdigit() and int(declared) > max_bytes:
-            raise ValueError(f"response larger than {max_bytes} bytes")
-        size = 0
-        chunks: list[bytes] = []
-        async for chunk in response.aiter_bytes(65536):
-            size += len(chunk)
-            if size > max_bytes:
-                raise ValueError(f"response larger than {max_bytes} bytes")
-            chunks.append(chunk)
-        encoding = response.encoding or "utf-8"
-    return b"".join(chunks).decode(encoding, errors="replace")
+        body = await _bounded_body(response, max_bytes)
+        return body.decode(response.encoding or "utf-8", errors="replace")
 
 
 async def _audit_runtime_html(
@@ -297,43 +313,38 @@ async def resolve_ref(
     client: httpx.AsyncClient,
     _depth: int = 0,
     origin: str | None = None,
+    *,
+    preserve: bool = False,
 ) -> Resolved:
     """Resolve a reference to a box-local playable URL.
 
     Network-dependent steps (probes, metadata fetch, verse scrape) degrade
     gracefully: a failure returns the best mechanical answer with a note
-    rather than raising.
+    rather than raising. Preserve admits newly captured static media as
+    stored rather than evictable; native artifacts retain their own storage
+    path.
     """
     ref = ref.strip()
     if origin:
-        # Recursive resolver calls inherit this request origin through Settings,
-        # even where legacy helpers do not take an origin argument.
+        # Recursive resolver calls inherit the request origin through Settings.
         settings = settings.model_copy(update={
             "ipfs_public_base": origin.rstrip("/"),
             "arweave_public_base": origin.rstrip("/"),
         })
     if _depth > _MAX_DEPTH:
-        return Resolved(ref, ref, "play", None, False, note="recursion limit reached")
+        return Resolved.failed(ref, note="recursion limit reached")
 
     if ref.startswith(("upload:sha256:", "data:sha256:")):
         record = StaticStore(
             settings.static_root, settings.static_cache_max_bytes
         ).resolution(ref)
         if record is None:
-            return Resolved(ref, ref, "play", None, False, note="stored reference not found")
+            return Resolved.failed(ref, note="stored reference not found")
         if not playable(record):
             # Mirror GET /resolve: a recorded failure resolves to nothing,
             # never to the media path the record says did not work.
-            return Resolved(
-                ref,
-                ref,
-                "play",
-                None,
-                False,
-                status=ResolutionStatus.FAILED,
-                note=str(record.get("reason") or "recorded failure"),
-            )
-        base = origin.rstrip("/") if origin else settings.ipfs_public_base.rstrip("/")
+            return Resolved.failed(ref, note=str(record.get("reason") or "recorded failure"))
+        base = settings.ipfs_public_base.rstrip("/")
         media_type = record.get("media_type")
         status = ResolutionStatus(str(record["status"]))
         source_kind = "upload" if ref.startswith("upload:") else "data"
@@ -356,7 +367,7 @@ async def resolve_ref(
         if override is not None:
             # Checked at every recursion depth on purpose: a dead ref is
             # usually discovered inside live metadata, not at the entry point.
-            inner = await resolve_ref(override.replacement, settings, client, _depth + 1)
+            inner = await resolve_ref(override.replacement, settings, client, _depth + 1, preserve=preserve)
             return replace(
                 inner,
                 original_ref=ref,
@@ -368,43 +379,44 @@ async def resolve_ref(
     ipfs = ipfs_parts(ref)
     if ipfs is not None:
         cid, path = ipfs
-        result = await _resolve_ipfs(ref, cid, path, settings, client, _depth, origin)
+        result = await _resolve_ipfs(ref, cid, path, settings, client, _depth, preserve)
         result.source_kind = result.source_kind or "ipfs"
         return result
 
     arweave = arweave_parts(ref)
     if arweave is not None:
         txid, path = arweave
-        result = await _resolve_arweave(ref, txid, path, settings, client, _depth, origin)
+        result = await _resolve_arweave(ref, txid, path, settings, client, _depth, preserve)
         result.source_kind = result.source_kind or "arweave"
         return result
 
     if ref.startswith("data:"):
-        return await _resolve_data_uri(ref, settings, client, _depth, origin)
+        return await _resolve_data_uri(ref, settings, client, _depth, preserve)
 
     parsed = urlparse(ref)
     if parsed.hostname in _VERSE_HOSTS:
         if parsed.path.startswith("/artworks/"):
-            return await _resolve_verse(ref, settings, client, _depth, origin)
+            return await _resolve_verse(ref, settings, client, _depth, preserve)
         items_coordinates = _verse_items_coordinates(parsed.path)
         if items_coordinates is not None:
             contract, token_id = items_coordinates
-            return await _resolve_verse_items(ref, contract, token_id, settings, client, _depth, origin)
+            return await _resolve_verse_items(ref, contract, token_id, settings, client, _depth, preserve)
         # Malformed /items/ paths (bad chain segment, address, or token id)
         # are not a recognized Verse shape — fall through to generic HTTP
         # handling below rather than treating them as Verse references.
 
     if parsed.scheme in {"http", "https"}:
-        return await _resolve_direct(ref, parsed.path, settings, client, _depth, origin)
+        async with _static_fetch_slot(settings):
+            return await _resolve_direct(ref, parsed.path, settings, client, _depth, preserve)
 
-    return Resolved(ref, ref, "play", None, False, note="unrecognized reference")
+    return Resolved.failed(ref, note="unrecognized reference")
 
 
 async def _resolve_ipfs(
-    ref: str, cid: str, path: str, settings: Settings, client, depth: int, origin: str | None
+    ref: str, cid: str, path: str, settings: Settings, client, depth: int, preserve: bool
 ) -> Resolved:
     query = urlparse(ref).query
-    public = f"{origin.rstrip('/') if origin else settings.ipfs_public_base}/ipfs/{cid}{path}"
+    public = f"{settings.ipfs_public_base}/ipfs/{cid}{path}"
     internal = f"{settings.ipfs_internal}/ipfs/{cid}{path}"
     native_ref = f"ipfs://{cid}{path}"
     if query:
@@ -417,33 +429,27 @@ async def _resolve_ipfs(
         # Kubo answers an unslashed directory HEAD with a 301, which the
         # non-redirecting shared client reports as a failed probe. Ask the
         # API-side listing before concluding the artifact is unavailable.
-        descended = await _resolve_ipfs_dir(ref, cid, path, settings, client, depth)
+        descended = await _resolve_ipfs_dir(ref, cid, path, settings, client, depth, preserve)
         if descended is not None:
             return descended
-        return Resolved(
-            ref, public, "play", "ipfs", False, source_kind="ipfs", final_ref=native_ref,
-            note="local IPFS backend cannot serve this artifact",
+        return Resolved.failed(
+            ref, resolved_url=public, provider="ipfs", source_kind="ipfs", final_ref=native_ref,
+            note="local IPFS backend cannot serve this artifact", failure_reason=ResolutionFailure.PROBE_FAILED,
         )
     seg = (path or cid).rsplit("/", 1)[-1]
     ext = extension_of(seg)
-    if ext == "json":
-        return await _resolve_token_metadata(
-            ref, internal, "ipfs", settings, client, depth,
-            source_kind="ipfs", final_ref=native_ref,
-        )
-
     content_type = headers.get("content-type")
     main = _main_content_type(content_type)
 
-    if main == "application/json":
+    if ext == "json" or main == "application/json":
         return await _resolve_token_metadata(
-            ref, internal, "ipfs", settings, client, depth,
+            ref, internal, "ipfs", settings, client, depth, preserve,
             source_kind="ipfs", final_ref=native_ref,
         )
-    if headers is not None and main is None:
+    if main is None:
         # Kubo answers a directory HEAD with 200 and no Content-Type (files
         # always carry one): list the directory and descend.
-        descended = await _resolve_ipfs_dir(ref, cid, path, settings, client, depth)
+        descended = await _resolve_ipfs_dir(ref, cid, path, settings, client, depth, preserve)
         if descended is not None:
             return descended
     if main == "text/html":
@@ -468,7 +474,7 @@ async def _resolve_ipfs(
 
 
 async def _resolve_ipfs_dir(
-    ref: str, cid: str, path: str, settings: Settings, client, depth: int
+    ref: str, cid: str, path: str, settings: Settings, client, depth: int, preserve: bool
 ) -> Resolved | None:
     """Descend into a UnixFS directory: index.html when present, else the
     largest file child, and recurse.
@@ -508,18 +514,18 @@ async def _resolve_ipfs_dir(
     query = urlparse(ref).query
     if query:
         target = f"{target}?{query}"
-    inner = await resolve_ref(target, settings, client, depth + 1)
+    inner = await resolve_ref(target, settings, client, depth + 1, preserve=preserve)
     return replace(inner, original_ref=ref)
 
 
 async def _resolve_arweave(
-    ref: str, txid: str, path: str, settings: Settings, client, depth: int, origin: str | None
+    ref: str, txid: str, path: str, settings: Settings, client, depth: int, preserve: bool
 ) -> Resolved:
     # The path is part of the identity: Arweave path manifests resolve
     # txid/sub/path to a distinct resource (e.g. per-token metadata files
     # beneath one manifest txid).
     query = urlparse(ref).query
-    public = f"{origin.rstrip('/') if origin else settings.arweave_public_base}/arweave/{txid}{path}"
+    public = f"{settings.arweave_public_base}/arweave/{txid}{path}"
     native_ref = f"ar://{txid}{path}"
     if query:
         public = f"{public}?{query}"
@@ -527,17 +533,17 @@ async def _resolve_arweave(
     internal = f"{settings.arweave_internal.rstrip('/')}/{txid}{path}"
     headers = await probe_headers(client, internal, timeout=settings.arweave_cold_timeout)
     if headers is None:
-        return Resolved(
-            ref, public, "play", "arweave", False, source_kind="arweave", final_ref=native_ref,
-            note="local AR.IO backend cannot serve this artifact",
+        return Resolved.failed(
+            ref, resolved_url=public, provider="arweave", source_kind="arweave", final_ref=native_ref,
+            note="local AR.IO backend cannot serve this artifact", failure_reason=ResolutionFailure.PROBE_FAILED,
         )
     content_type = headers.get("content-type")
     main = _main_content_type(content_type)
 
     integrity = _arweave_integrity(headers)
-    if main == "application/json":
+    if main in {"application/json", "application/x.arweave-manifest+json"}:
         return await _resolve_token_metadata(
-            ref, internal, "arweave", settings, client, depth,
+            ref, internal, "arweave", settings, client, depth, preserve,
             source_kind="arweave", final_ref=native_ref,
         )
     if main == "text/html":
@@ -555,82 +561,70 @@ async def _resolve_arweave(
 
 
 async def _resolve_direct(
-    ref: str, path: str, settings: Settings, client, depth: int, origin: str | None
-) -> Resolved:
-    # Bound concurrent external body streams; metadata-only recursive work is
-    # small and separately bounded by fetch_max_bytes.
-    async with _static_fetch_slot(settings):
-        return await _resolve_direct_fetch(ref, path, settings, client, depth, origin)
-
-
-async def _resolve_direct_fetch(
-    ref: str, path: str, settings: Settings, client, depth: int, origin: str | None
+    ref: str, path: str, settings: Settings, client, depth: int, preserve: bool
 ) -> Resolved:
     seg = path.rsplit("/", 1)[-1]
-    ext = extension_of(seg)
     if not await _dns_fetch_allowed(ref, settings):
         # Everything past here fetches/probes the URL — resolve DNS first and
         # refuse internal/private answers before any connection.
-        return Resolved(ref, ref, "play", None, False, note="refusing to fetch internal/private URL")
-    if ext == "json":
-        return await _resolve_token_metadata(ref, ref, "token-metadata", settings, client, depth)
+        return Resolved.failed(ref, note="refusing to fetch internal/private URL")
+    if extension_of(seg) == "json":
+        return await _resolve_token_metadata(ref, ref, "token-metadata", settings, client, depth, preserve)
 
-    # HTTP is copied to Curio's static backend; it is never added to Kubo.
-    # Stream it to a bounded tempfile rather than collecting an attacker-sized
-    # body in memory. _safe_stream pins DNS and validates every redirect hop.
-    store = StaticStore(settings.static_root, settings.static_cache_max_bytes)
-    temporary: str | None = None
     try:
         async with _safe_stream(client, "GET", ref, settings) as response:
             response.raise_for_status()
             content_type = response.headers.get("content-type")
-            declared = response.headers.get("content-length")
-            cap = settings.fetch_max_bytes if _main_content_type(content_type) == "application/json" else settings.static_max_bytes
-            if declared and declared.isdigit() and int(declared) > cap:
-                raise ValueError(f"response larger than {cap} bytes")
-            if _main_content_type(content_type) == "application/json":
-                chunks: list[bytes] = []
-                size = 0
-                async for chunk in response.aiter_bytes(65536):
-                    size += len(chunk)
-                    if size > cap:
-                        raise ValueError(f"response larger than {cap} bytes")
-                    chunks.append(chunk)
-                return await _resolve_metadata_dict(ref, json.loads(b"".join(chunks)), "token-metadata", settings, client, depth)
-            store.root.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=store.root, prefix=".fetch-", delete=False) as output:
-                temporary = output.name
-                size = 0
-                async for chunk in response.aiter_bytes(65536):
-                    size += len(chunk)
-                    if size > cap:
-                        raise ValueError(f"response larger than {cap} bytes")
-                    output.write(chunk)
-        entry = store.put_file(
-            Path(temporary),
-            media_type=content_type,
-            filename=seg or None,
-            source_ref=ref,
-            storage_status="stored" if _STORAGE_INTENT.get() else "cached",
-        )
-        temporary = None  # put_file atomically moved it
+            main = _main_content_type(content_type)
+            if main != "application/json":
+                entry = await _store_http_media(response, ref, seg or None, settings, preserve)
+                method = "send" if main == "text/html" else infer_playback_method(path)
+                return _static_media_result(ref, entry, "http", content_type, method, settings)
+            metadata = json.loads(await _bounded_body(response, settings.fetch_max_bytes))
+        return await _resolve_metadata(ref, metadata, "token-metadata", settings, client, depth, preserve)
     except CacheQuotaError as exc:
-        return Resolved(
-            ref, ref, "play", "http", False, note=f"media cache admission failed: {exc}",
+        return Resolved.failed(
+            ref, provider="http", note=f"media cache admission failed: {exc}",
             source_kind="http", final_ref=ref,
         )
-    except (httpx.HTTPError, ValueError, OSError, json.JSONDecodeError) as exc:
-        return Resolved(
-            ref, ref, "play", "http", False, note=f"media fetch failed: {exc}",
+    except (httpx.HTTPError, ValueError, OSError) as exc:
+        return Resolved.failed(
+            ref, provider="http", note=f"media fetch failed: {exc}",
             source_kind="http", final_ref=ref,
+        )
+
+
+async def _store_http_media(
+    response: httpx.Response, ref: str, filename: str | None, settings: Settings, preserve: bool
+) -> dict[str, object]:
+    """Stream media to disk before handing it to the static store."""
+    store = StaticStore(settings.static_root, settings.static_cache_max_bytes)
+    store.root.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=store.root, prefix=".fetch-", delete=False) as output:
+            temporary = Path(output.name)
+            async for chunk in _bounded_chunks(response, settings.static_max_bytes):
+                output.write(chunk)
+        return store.put_file(
+            temporary,
+            media_type=response.headers.get("content-type"),
+            filename=filename,
+            source_ref=ref,
+            storage_status="stored" if preserve else "cached",
         )
     finally:
-        if temporary:
-            Path(temporary).unlink(missing_ok=True)
-    public_origin = origin.rstrip("/") if origin else settings.ipfs_public_base.rstrip("/")
-    url = f"{public_origin}/media/{entry['id']}"
-    method = "send" if _main_content_type(content_type) == "text/html" else infer_playback_method(path)
-    return Resolved(ref, url, method, "http", True, content_type=content_type, source_kind="http", final_ref=ref,
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _static_media_result(
+    ref: str, entry: dict[str, object], provider: str, content_type: str | None,
+    method: str, settings: Settings,
+) -> Resolved:
+    base = settings.ipfs_public_base.rstrip("/")
+    return Resolved(ref, f"{base}/media/{entry['id']}", method, provider, True,
+        content_type=content_type, source_kind=provider, final_ref=ref,
         status=ResolutionStatus.LIVE_DEPENDENT if _main_content_type(content_type) == "text/html" else ResolutionStatus.READY,
         integrity={"algorithm": "sha256", "digest": str(entry["digest"])})
 
@@ -641,6 +635,41 @@ def _arweave_integrity(headers: httpx.Headers) -> dict[str, str] | None:
     return {"algorithm": "arweave-data-digest", "digest": digest} if digest else None
 
 
+async def _metadata_json(url: str, ref: str, settings: Settings, client: httpx.AsyncClient) -> Any:
+    ar = arweave_parts(ref)
+    document = json.loads(await _bounded_text(client, url, settings.fetch_max_bytes, settings))
+    if not ar:
+        return document
+
+    # AR.IO may return the manifest itself (sometimes inside an AO envelope)
+    # instead of the requested entry. Follow at most one local transaction.
+    txid, path = ar
+    for hop in range(2):
+        if isinstance(document, dict) and "raw-id" in document and "body" in document:
+            body = document["body"]
+            if not isinstance(body, str):
+                raise ValueError("Invalid Arweave metadata body")
+            document = json.loads(body)
+        if not isinstance(document, dict) or document.get("manifest") != "arweave/paths":
+            return document
+        if hop:
+            raise ValueError("Nested Arweave metadata manifest")
+        index = document.get("index")
+        key = unquote(path.removeprefix("/")) or (index.get("path") if isinstance(index, dict) else None)
+        paths = document.get("paths")
+        entry = paths.get(key) if isinstance(paths, dict) and isinstance(key, str) else None
+        target = entry.get("id") if isinstance(entry, dict) else None
+        if not isinstance(target, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", target) or target == txid:
+            raise ValueError("Missing or invalid Arweave manifest entry")
+        url = f"{settings.arweave_internal.rstrip('/')}/{target}"
+        text = await _bounded_text(client, url, settings.fetch_max_bytes, settings)
+        try:
+            document = json.loads(text)
+        except ValueError:
+            # The entry was read; it is a page or media file, not a metadata document.
+            raise ValueError("Arweave manifest entry is not JSON metadata") from None
+
+
 async def _resolve_token_metadata(
     ref: str,
     fetch_url: str,
@@ -648,6 +677,7 @@ async def _resolve_token_metadata(
     settings: Settings,
     client: httpx.AsyncClient,
     depth: int,
+    preserve: bool,
     *,
     source_kind: str | None = None,
     final_ref: str | None = None,
@@ -655,42 +685,78 @@ async def _resolve_token_metadata(
     """Resolve metadata while retaining a recognized native identity on failure."""
     failure = {"source_kind": source_kind, "final_ref": final_ref}
     if not await _dns_fetch_allowed(fetch_url, settings):
-        return Resolved(
-            ref, ref, "play", provider, False,
+        return Resolved.failed(
+            ref, provider=provider,
             note="refusing to fetch internal/private URL", **failure,
         )
     try:
-        metadata: Any = json.loads(await _bounded_text(client, fetch_url, settings.fetch_max_bytes, settings))
+        metadata = await _metadata_json(fetch_url, final_ref or ref, settings, client)
     except (httpx.HTTPError, ValueError) as exc:
-        return Resolved(
-            ref, ref, "play", provider, False,
+        return Resolved.failed(
+            ref, provider=provider,
             note=f"metadata fetch failed: {exc}", **failure,
         )
-    if not isinstance(metadata, dict):
-        return Resolved(
-            ref, ref, "play", provider, False, note="metadata is not a JSON object", **failure,
-        )
-    return await _resolve_metadata_dict(ref, metadata, provider, settings, client, depth)
+    return await _resolve_metadata(ref, metadata, provider, settings, client, depth, preserve, **failure)
 
 
-async def _resolve_metadata_dict(
-    ref: str, metadata: dict[str, Any], provider: str, settings: Settings, client, depth: int
+async def _resolve_metadata(
+    ref: str, metadata: Any, provider: str, settings: Settings, client, depth: int, preserve: bool,
+    *, source_kind: str | None = None, final_ref: str | None = None,
 ) -> Resolved:
+    if not isinstance(metadata, dict):
+        return Resolved.failed(ref, provider=provider, note="metadata is not a JSON object",
+                               source_kind=source_kind, final_ref=final_ref)
     name = metadata.get("name")
     title = name if isinstance(name, str) else None
 
-    target = pick_media_field(metadata) or await _pick_image(metadata, settings, client)
+    target = await _identify_media(metadata, settings, client)
     if target is None:
-        return Resolved(
-            ref, ref, "play", provider, False, title=title,
+        return Resolved.failed(
+            ref, provider=provider, title=title,
             note="metadata has no animation/image field",
         )
 
-    inner = await resolve_ref(target, settings, client, depth + 1)
+    inner = await resolve_ref(target, settings, client, depth + 1, preserve=preserve)
     return replace(inner, original_ref=ref, provider=provider, title=title or inner.title)
 
 
-_DATA_URI_RE = re.compile(r"^data:([^,]*),(.*)$", re.DOTALL)
+def _data_uri_parts(ref: str) -> tuple[str, bool, str] | None:
+    if not ref.startswith("data:"):
+        return None
+    comma = ref.find(",", 5)
+    if comma == -1:
+        return None
+    mediatype, *params = ref[5:comma].split(";")
+    is_base64 = any(p.strip().lower() == "base64" for p in params)
+    return mediatype.strip().lower() or "text/plain", is_base64, ref[comma + 1:]
+
+
+def _decode_data_payload(payload: str, is_base64: bool, limit: int, *, metadata: bool = False) -> bytes:
+    # Bound the allocation before decoding, then check the actual byte count.
+    encoded_limit = (limit + 2) // 3 * 4 if is_base64 else limit * 3
+    if len(payload) > encoded_limit:
+        raise ValueError("data: URI exceeds configured size limit")
+    try:
+        data = base64.b64decode(payload, validate=not metadata) if is_base64 else unquote_to_bytes(payload)
+    except ValueError as exc:
+        raise ValueError(f"data: URI decode failed: {exc}") from exc
+    if len(data) > limit:
+        prefix = "data: URI decode failed: " if metadata else ""
+        raise ValueError(f"{prefix}data: URI exceeds configured size limit")
+    return data
+
+
+def _inline_metadata(payload: str, is_base64: bool, limit: int) -> Any:
+    data = _decode_data_payload(payload, is_base64, limit, metadata=True)
+    # Retain the metadata reader's tolerance for malformed UTF-8, while
+    # bounding the result even when replacement characters grow it.
+    text = data.decode("utf-8", errors="replace")
+    try:
+        if len(text.encode("utf-8")) > limit:
+            raise ValueError("data: URI exceeds configured size limit")
+        return json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"data: URI decode failed: {exc}") from exc
 
 
 async def read_token_metadata(
@@ -703,96 +769,56 @@ async def read_token_metadata(
     contract returned a pointer whose metadata cannot currently be read; the
     caller must not silently replace it with an indexer's stale copy.
     """
-    match = _DATA_URI_RE.match(token_uri)
-    if match is not None:
-        params, payload = match.group(1).split(";"), match.group(2)
-        mediatype = params[0].strip().lower() or "text/plain"
-        if mediatype != "application/json":
-            return None
-        if len(payload) > settings.data_max_bytes * (4 // 3 + 1) + 16:
-            return None
-        try:
-            text = (
-                base64.b64decode(payload, validate=False).decode("utf-8", errors="replace")
-                if any(p.strip().lower() == "base64" for p in params[1:])
-                else unquote(payload)
-            )
-            if len(text.encode("utf-8")) > settings.data_max_bytes:
-                return None
-            metadata: Any = json.loads(text)
-        except ValueError:
-            return None
-        return metadata if isinstance(metadata, dict) else None
-
     try:
-        metadata = json.loads(
-            await _bounded_text(
-                client, _internal_fetch_url(token_uri, settings), settings.fetch_max_bytes, settings
-            )
-        )
+        if token_uri.startswith("data:"):
+            parts = _data_uri_parts(token_uri)
+            if parts is None or parts[0] != "application/json":
+                return None
+            _, is_base64, payload = parts
+            metadata = _inline_metadata(payload, is_base64, settings.data_max_bytes)
+        else:
+            metadata = await _metadata_json(_internal_fetch_url(token_uri, settings), token_uri, settings, client)
     except (httpx.HTTPError, ValueError):
         return None
     return metadata if isinstance(metadata, dict) else None
 
 
 async def _resolve_data_uri(
-    ref: str, settings: Settings, client, depth: int, origin: str | None
+    ref: str, settings: Settings, client, depth: int, preserve: bool
 ) -> Resolved:
     """RFC 2397 data: URIs — the tokenURI form of fully on-chain works.
 
     JSON metadata is decoded and recursed into like any other tokenURI;
-    anything else (inline SVG, HTML, images) is already playable bytes and
-    passes through — a data: URL is its own self-contained content.
+    anything else (inline SVG, HTML, images) is stored as playable bytes.
     """
-    match = _DATA_URI_RE.match(ref)
-    if match is None:
-        return Resolved(ref, ref, "play", "data", False, note="malformed data: URI", final_ref=ref)
-    params, payload = match.group(1).split(";"), match.group(2)
-    mediatype = params[0].strip().lower() or "text/plain"
-    is_base64 = any(p.strip().lower() == "base64" for p in params[1:])
-    # Reject before decode: base64 expands by at most 3/4, percent encoding
-    # can only shrink. This prevents a giant tokenURI from allocating first.
-    encoded_limit = settings.data_max_bytes * (4 // 3 + 1) + 16
-    if len(payload) > encoded_limit:
-        return Resolved(ref, ref, "play", "data", False, note="data: URI exceeds configured size limit", final_ref=ref)
+    parts = _data_uri_parts(ref)
+    if parts is None:
+        return Resolved.failed(ref, provider="data", note="malformed data: URI", final_ref=ref)
+    mediatype, is_base64, payload = parts
 
     if mediatype == "application/json":
         try:
-            text = (
-                base64.b64decode(payload, validate=False).decode("utf-8", errors="replace")
-                if is_base64
-                else unquote(payload)
-            )
-            if len(text.encode("utf-8")) > settings.data_max_bytes:
-                raise ValueError("data: URI exceeds configured size limit")
-            metadata: Any = json.loads(text)
+            metadata = _inline_metadata(payload, is_base64, settings.data_max_bytes)
         except ValueError as exc:
-            return Resolved(ref, ref, "play", "data", False, note=f"data: URI decode failed: {exc}", final_ref=ref)
-        if not isinstance(metadata, dict):
-            return Resolved(ref, ref, "play", "data", False, note="metadata is not a JSON object", final_ref=ref)
-        return await _resolve_metadata_dict(ref, metadata, "data", settings, client, depth)
+            return Resolved.failed(ref, provider="data", note=str(exc), final_ref=ref)
+        return await _resolve_metadata(ref, metadata, "data", settings, client, depth, preserve, final_ref=ref)
 
     try:
-        data = base64.b64decode(payload, validate=True) if is_base64 else unquote(payload).encode()
+        data = _decode_data_payload(payload, is_base64, settings.data_max_bytes)
     except ValueError as exc:
-        return Resolved(ref, ref, "play", "data", False, note=f"data: URI decode failed: {exc}", final_ref=ref)
-    if len(data) > settings.data_max_bytes:
-        return Resolved(ref, ref, "play", "data", False, note="data: URI exceeds configured size limit", final_ref=ref)
+        return Resolved.failed(ref, provider="data", note=str(exc), final_ref=ref)
     try:
         entry = StaticStore(settings.static_root, settings.static_cache_max_bytes).put(
             data,
             media_type=mediatype,
             filename=None,
             source_ref=ref,
-            storage_status="stored" if _STORAGE_INTENT.get() else "cached",
+            storage_status="stored" if preserve else "cached",
         )
     except CacheQuotaError as exc:
-        return Resolved(ref, ref, "play", "data", False, note=f"media cache admission failed: {exc}", final_ref=ref)
-    base = origin.rstrip("/") if origin else settings.ipfs_public_base.rstrip("/")
+        return Resolved.failed(ref, provider="data", note=f"media cache admission failed: {exc}", final_ref=ref)
     method = "send" if mediatype == "text/html" else "play"
-    return Resolved(ref, f"{base}/media/{entry['id']}", method, "data", True, content_type=mediatype,
-        source_kind="data", final_ref=ref, status=ResolutionStatus.LIVE_DEPENDENT if mediatype == "text/html" else ResolutionStatus.READY,
-        integrity={"algorithm": "sha256", "digest": str(entry["digest"])})
+    return _static_media_result(ref, entry, "data", mediatype, method, settings)
 
 
 def pick_media_field(metadata: dict[str, Any]) -> str | None:
@@ -803,7 +829,11 @@ def pick_media_field(metadata: dict[str, Any]) -> str | None:
     return None
 
 
-async def _pick_image(metadata: dict[str, Any], settings: Settings, client) -> str | None:
+async def _identify_media(metadata: dict[str, Any], settings: Settings, client) -> str | None:
+    """Choose the media reference without fetching its body or storing it."""
+    animation = pick_media_field(metadata)
+    if animation is not None:
+        return animation
     candidates: list[str] = []
     for key in _IMAGE_FIELDS:
         value = metadata.get(key)
@@ -971,7 +1001,9 @@ async def ethereum_token_uri(
     return None
 
 
-async def _resolve_token_uri(ref: str, token_uri: str, settings: Settings, client, depth: int) -> Resolved:
+async def _resolve_token_uri(
+    ref: str, token_uri: str, settings: Settings, client, depth: int, preserve: bool
+) -> Resolved:
     """Resolve a discovered tokenURI (page-scraped or chain-derived) into
     media, tagged as a verse-provider result.
 
@@ -983,7 +1015,7 @@ async def _resolve_token_uri(ref: str, token_uri: str, settings: Settings, clien
     duplicating that decode.
     """
     if token_uri.startswith("data:"):
-        inner = await resolve_ref(token_uri, settings, client, depth + 1)
+        inner = await resolve_ref(token_uri, settings, client, depth + 1, preserve=preserve)
         return replace(inner, original_ref=ref, provider="verse")
 
     ipfs = ipfs_parts(token_uri)
@@ -994,7 +1026,7 @@ async def _resolve_token_uri(ref: str, token_uri: str, settings: Settings, clien
         else f"ar://{arweave[0]}{arweave[1]}" if arweave is not None else None
     )
     return await _resolve_token_metadata(
-        ref, _internal_fetch_url(token_uri, settings), "verse", settings, client, depth,
+        ref, _internal_fetch_url(token_uri, settings), "verse", settings, client, depth, preserve,
         source_kind=source_kind, final_ref=final_ref,
     )
 
@@ -1019,7 +1051,7 @@ def _disclose_dead_chain_ref(result: Resolved, dead_chain: Resolved | None) -> R
 
 
 async def _resolve_verse_chain_or_none(
-    ref: str, contract: str, token_id: int, settings: Settings, client, depth: int
+    ref: str, contract: str, token_id: int, settings: Settings, client, depth: int, preserve: bool
 ) -> Resolved | None:
     """Attempt chain-first resolution for known (contract, token_id)
     coordinates.
@@ -1035,10 +1067,12 @@ async def _resolve_verse_chain_or_none(
     chain_token_uri = await ethereum_token_uri(client, settings, contract, token_id)
     if not chain_token_uri:
         return None
-    return await _resolve_token_uri(ref, chain_token_uri, settings, client, depth)
+    return await _resolve_token_uri(ref, chain_token_uri, settings, client, depth, preserve)
 
 
-async def _scrape_verse_media(ref: str, text: str, settings: Settings, client, depth: int) -> Resolved | None:
+async def _scrape_verse_media(
+    ref: str, text: str, settings: Settings, client, depth: int, preserve: bool
+) -> Resolved | None:
     """The first of tokenUri / iframeUrl / og:image found in a Verse page's
     markup, resolved into media — or None if the page yields nothing
     playable. Shared by artwork-page and items-URL resolution: both fall
@@ -1046,25 +1080,25 @@ async def _scrape_verse_media(ref: str, text: str, settings: Settings, client, d
     """
     token_uri = _extract_embedded_value(text, "tokenUri")
     if token_uri:
-        return await _resolve_token_uri(ref, token_uri, settings, client, depth)
+        return await _resolve_token_uri(ref, token_uri, settings, client, depth, preserve)
 
     iframe_url = _extract_embedded_value(text, "iframeUrl")
     if iframe_url:
-        inner = await resolve_ref(iframe_url, settings, client, depth + 1)
+        inner = await resolve_ref(iframe_url, settings, client, depth + 1, preserve=preserve)
         return replace(inner, original_ref=ref, provider="verse", playback_method="send")
 
     for match in _META_IMAGE_RE.finditer(text):
         image_url = html.unescape(match.group(1))
         if urlparse(image_url).path == "/opengraph-image.png":
             continue  # verse's site-wide default, not the artwork
-        inner = await resolve_ref(_to_verse_source_url(image_url), settings, client, depth + 1)
+        inner = await resolve_ref(_to_verse_source_url(image_url), settings, client, depth + 1, preserve=preserve)
         return replace(inner, original_ref=ref, provider="verse")
 
     return None
 
 
 async def _resolve_verse(
-    ref: str, settings: Settings, client, depth: int, origin: str | None
+    ref: str, settings: Settings, client, depth: int, preserve: bool
 ) -> Resolved:
     """Resolve a Verse artwork page, including works that are not minted yet.
 
@@ -1086,7 +1120,7 @@ async def _resolve_verse(
         if dead_chain is None:
             coordinates = _extract_verse_chain_coordinates(text)
             if coordinates is not None:
-                chain_result = await _resolve_verse_chain_or_none(ref, *coordinates, settings, client, depth)
+                chain_result = await _resolve_verse_chain_or_none(ref, *coordinates, settings, client, depth, preserve)
                 if chain_result is not None:
                     if chain_result.resolved:
                         return chain_result
@@ -1095,15 +1129,17 @@ async def _resolve_verse(
                     # for playability, carrying disclosure of what's missing.
                     dead_chain = chain_result
 
-        scraped = await _scrape_verse_media(ref, text, settings, client, depth)
+        scraped = await _scrape_verse_media(ref, text, settings, client, depth, preserve)
         if scraped is not None:
             return _disclose_dead_chain_ref(scraped, dead_chain)
 
-    return _disclose_dead_chain_ref(Resolved(ref, ref, "send", "verse", False, note=note), dead_chain)
+    return _disclose_dead_chain_ref(
+        Resolved.failed(ref, playback_method="send", provider="verse", note=note), dead_chain,
+    )
 
 
 async def _resolve_verse_items(
-    ref: str, contract: str, token_id: int, settings: Settings, client, depth: int, origin: str | None
+    ref: str, contract: str, token_id: int, settings: Settings, client, depth: int, preserve: bool
 ) -> Resolved:
     """`/items/ethereum/<contract>/<tokenId>` already names its chain
     coordinates in the URL: skip page scraping and go straight to the chain.
@@ -1115,7 +1151,7 @@ async def _resolve_verse_items(
     records what was attempted even when nothing plays.
     """
     coordinates_desc = f"contract {contract} token {token_id}"
-    chain_result = await _resolve_verse_chain_or_none(ref, contract, token_id, settings, client, depth)
+    chain_result = await _resolve_verse_chain_or_none(ref, contract, token_id, settings, client, depth, preserve)
     if chain_result is not None and chain_result.resolved:
         return chain_result
     dead_chain = chain_result
@@ -1124,11 +1160,11 @@ async def _resolve_verse_items(
         text = await _bounded_text(client, ref, settings.fetch_max_bytes, settings)
     except (httpx.HTTPError, ValueError) as exc:
         note = f"chain resolution failed for {coordinates_desc}; items page fetch failed: {exc}"
-        return _disclose_dead_chain_ref(Resolved(ref, ref, "play", "verse", False, note=note), dead_chain)
+        return _disclose_dead_chain_ref(Resolved.failed(ref, provider="verse", note=note), dead_chain)
 
-    scraped = await _scrape_verse_media(ref, text, settings, client, depth)
+    scraped = await _scrape_verse_media(ref, text, settings, client, depth, preserve)
     if scraped is not None:
         return _disclose_dead_chain_ref(scraped, dead_chain)
 
     note = f"chain resolution failed for {coordinates_desc}; no tokenUri/iframeUrl/og:image found on items page"
-    return _disclose_dead_chain_ref(Resolved(ref, ref, "play", "verse", False, note=note), dead_chain)
+    return _disclose_dead_chain_ref(Resolved.failed(ref, provider="verse", note=note), dead_chain)

@@ -2,10 +2,7 @@ name: curio
 
 services:
   resolver:
-    image: curio-resolver:0.4.0
-    build:
-      context: ${CURIO_APP_ROOT:?set CURIO_APP_ROOT}/current/resolver
-      dockerfile: Dockerfile
+    image: curio-resolver:0.11.1
     restart: unless-stopped
     user: "${CURIO_HOST_UID:?set CURIO_HOST_UID}:${CURIO_HOST_GID:?set CURIO_HOST_GID}"
     environment:

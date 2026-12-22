@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     # keyed by canonical ref. Empty disables. Mtime-reloaded like overrides.
     favorites_path: str = ""
 
+    # Set by the appliance image. Never borrow the host user's ff-cli identity.
+    ff1_root: str = ""
+
     http_timeout: float = Field(default=20.0, gt=0)
     # Cap on any single body the resolver reads into memory (metadata JSON,
     # verse pages, directory listings). Media bytes are never buffered here.

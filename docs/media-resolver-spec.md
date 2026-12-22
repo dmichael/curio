@@ -141,3 +141,8 @@ found. Wallet token records disclose `token_uri` and `metadata_source`.
 
 Tezos mainnet inventory and indexed metadata come from TzKT. Wallet results are
 discovery data, not proof of authorship, authenticity, or ownership history.
+Tezos records list `creator_credits`: the addresses or names in the token's own
+`creators` and `authors` metadata, never the holder or first minter. A credited
+address may carry TzKT's account alias, labeled `tzkt_alias`. An alias is an
+indexer's label, not a verified artist credit. Alias lookup is best-effort: its
+failure leaves names null and never fails discovery or an inventory refresh.
