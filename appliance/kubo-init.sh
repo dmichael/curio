@@ -36,3 +36,5 @@ set_config Datastore.StorageMax "\"$storage_max\""
 set_config Swarm.ConnMgr.LowWater '20'
 set_config Swarm.ConnMgr.HighWater '50'
 set_config Routing.Type '"autoclient"'
+# Advertise pinned works without announcing each block on small boards.
+set_config Provide.Strategy '"roots"'
