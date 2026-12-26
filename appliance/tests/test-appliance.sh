@@ -58,6 +58,7 @@ core=s['ar-io-core']['environment']
 for key in ('RUN_OBSERVER','TRUSTED_GATEWAYS_URLS','ON_DEMAND_RETRIEVAL_ORDER','ANS104_UNBUNDLE_FILTER','ANS104_INDEX_FILTER','ENABLE_BACKGROUND_DATA_VERIFICATION','CHAIN_CACHE_TYPE','ENABLE_CHUNK_DATA_CACHE_CLEANUP'):
     assert key in core, key
 assert core['RUN_OBSERVER']=='false'
+assert core['START_WRITERS']=='false'
 assert core['ENABLE_BACKGROUND_DATA_VERIFICATION']=='false'
 assert core['TRUSTED_NODE_URL']=='https://arweave.net'
 assert core['CHAIN_CACHE_TYPE']=='lmdb'
@@ -89,8 +90,10 @@ f="$KUBO_TEST_STATE/$3"; if [ "$#" = 3 ]; then [ -f "$f" ] || exit 1; cat "$f"; 
 EOF
 chmod +x "$TMP/kubo-bin/ipfs"; : >"$TMP/kubo-state/writes"
 PATH="$TMP/kubo-bin:$PATH" KUBO_TEST_STATE="$TMP/kubo-state" CURIO_IPFS_STORAGE_MAX=42GB "$ROOT/appliance/kubo-init.sh"
+grep -Fxq '"roots"' "$TMP/kubo-state/Provide.Strategy" || fail 'Kubo must announce pinned roots'
+: >"$TMP/kubo-state/writes"
 PATH="$TMP/kubo-bin:$PATH" KUBO_TEST_STATE="$TMP/kubo-state" CURIO_IPFS_STORAGE_MAX=42GB "$ROOT/appliance/kubo-init.sh"
-[[ $(awk 'END{print NR}' "$TMP/kubo-state/writes") == 6 ]] || fail 'Kubo init was not convergent'
+[[ ! -s "$TMP/kubo-state/writes" ]] || fail 'Kubo init was not convergent'
 ! grep -E 'repo[[:space:]]+gc|pin[[:space:]]+rm' "$ROOT/appliance/kubo-init.sh"
 
 # A fake Docker run exercises per-user custom-root installation and an update:

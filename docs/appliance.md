@@ -30,8 +30,12 @@ The Compose file runs three services:
 | `ar-io-core` | Arweave fetch, persistent cache, and serving |
 
 AR.IO Core uses embedded LMDB and talks directly to Arweave nodes and gateways.
-It does not need Redis, Envoy, or Observer. Its automatic content cleanup is
-disabled.
+It fetches works by ID on demand without following the chain. It does not need
+Redis, Envoy, or Observer. Automatic content cleanup is disabled.
+
+Kubo announces the roots of pinned works rather than every block. This reduces
+network and CPU use on small boards. Peers can still fetch blocks from Curio,
+but may not discover it when searching for an individual block.
 
 ## Ports
 

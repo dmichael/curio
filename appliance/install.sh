@@ -2,7 +2,7 @@
 # Per-user Linux installer for a pinned image or a source checkout.
 set -eu
 
-AR_IO_CORE_IMAGE='ghcr.io/ar-io/ar-io-core:f3032933c6039305bc5ecec0d486526c6d60d6ea@sha256:1155d2042870e6ba2c1457258765c16b762fe66026e4a42799abfca3b5d0d900'
+AR_IO_CORE_IMAGE='ghcr.io/ar-io/ar-io-core:e93047a244eb7f1cdb305df0b7c12f151e245e87@sha256:093ad94f8d56f69b1e14e301366e20d4788d7b90a85145df007947b4f0932f27'
 fail() { echo "curio install: $*" >&2; exit 1; }
 remove_tree() { [ -d "$1" ] && [ ! -L "$1" ] && find "$1" -depth -delete; }
 read_env() { awk -F= -v k="$2" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' "$1"; }

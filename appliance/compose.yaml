@@ -65,7 +65,7 @@ services:
     networks: [curio]
 
   ar-io-core:
-    image: ghcr.io/ar-io/ar-io-core:f3032933c6039305bc5ecec0d486526c6d60d6ea@sha256:1155d2042870e6ba2c1457258765c16b762fe66026e4a42799abfca3b5d0d900
+    image: ghcr.io/ar-io/ar-io-core:e93047a244eb7f1cdb305df0b7c12f151e245e87@sha256:093ad94f8d56f69b1e14e301366e20d4788d7b90a85145df007947b4f0932f27
     user: "${CURIO_HOST_UID:?set CURIO_HOST_UID}:${CURIO_HOST_GID:?set CURIO_HOST_GID}"
     restart: unless-stopped
     env_file:
@@ -80,6 +80,8 @@ services:
       ANS104_UNBUNDLE_FILTER: '{"never":true}'
       ANS104_INDEX_FILTER: '{"never":true}'
       ENABLE_BACKGROUND_DATA_VERIFICATION: "false"
+      # Curio reads artwork by ID. It does not follow or index the chain.
+      START_WRITERS: "false"
       RUN_OBSERVER: "false"
       ON_DEMAND_RETRIEVAL_ORDER: trusted-gateways,ar-io-network,chunks-offset-aware,tx-data
       CHAIN_CACHE_TYPE: lmdb
