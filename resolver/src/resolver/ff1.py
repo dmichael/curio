@@ -272,7 +272,8 @@ async def display(refs, origin, title, duration, orientation, client):
             path = str(Path(tmp) / "playlist.json")
             Path(path).write_text(json.dumps(playlist))
             await _run("ff-cli", "validate", path)
-            await _run("ff-cli", "sign", path)
+            # FF OS 3.2.7 refuses playlists without a curator or feed signature.
+            await _run("ff-cli", "sign", "--role", "curator", path)
             if orientation == "auto":
                 orientation = await _orientation(record) if len(refs) == 1 else None
             if orientation in states and current["rotation"] in states:
