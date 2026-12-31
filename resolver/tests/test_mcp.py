@@ -1021,6 +1021,8 @@ async def test_ff1_display_checks_rotation_and_presentation(
             steps.append("--counterclockwise" not in cmd)
             return b"{}"
         steps.append(cmd[1])
+        if cmd[1] == "sign":
+            assert cmd[2:4] == ("--role", "curator")
         if cmd[1] == "play":
             playlist.update(json.loads(Path(cmd[2]).read_text()))
 
